@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src data: blob: https:; base-uri 'none'; form-action 'none'">
+<title>Rink ISYBAU · Vermessung & Entwässerung</title>
+<link rel="stylesheet" href="css/rink.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><div id="brandLogo" class="logomark" data-icon="logo"></div><div>Rink <b>ISYBAU</b><small>Vermessung &amp; Entwässerung</small></div></div>
+  <div class="project-top"><small>PROJEKT</small><span id="projectName"></span></div>
+  <div class="top-actions">
+    <button id="open" class="top-subtle"><i data-icon="folder"></i><span>Öffnen</span></button>
+    <button id="save" class="top-subtle"><i data-icon="save"></i><span>Speichern</span></button>
+    <button id="import" class="primary"><i data-icon="upload"></i>Importieren</button>
+  </div>
+</header>
+<div class="ribbon">
+  <div class="breadcrumb"><i data-icon="layers"></i> Arbeitsbereich <span>/</span> <strong>Plan &amp; Import</strong></div>
+  <div class="ribbon-actions">
+    <button id="crs" class="status-button"><span class="status-dot"></span><span id="crsLabel"></span></button>
+    <button id="osm" class="ribbon-btn" aria-pressed="false" title="Optionaler Online-Kartenhintergrund"><span class="switch"></span> Karte</button>
+    <button id="settings" class="ribbon-btn" aria-label="Einstellungen" title="Einstellungen"><i data-icon="settings"></i></button>
+    <button id="export" class="ribbon-btn export"><i data-icon="download"></i>Export</button>
+  </div>
+</div>
+<main class="workspace">
+  <aside class="left">
+    <div class="side-head"><span class="eyebrow">PROJEKTANSICHT</span><button id="projectMenu" class="icon-btn" title="Projektaktionen" aria-label="Projektaktionen"><i data-icon="more"></i></button></div>
+    <div class="side-title">Daten &amp; Ebenen</div>
+    <div id="layers" class="layers"></div>
+    <div class="aside-foot"><span class="offline-dot"></span><div><strong>Lokaler Arbeitsbereich</strong><small>Verarbeitung auf diesem Gerät</small></div></div>
+  </aside>
+  <section class="center-pane" aria-label="Plan und Prüfungen">
+    <div class="map-bar"><div class="map-title"><i data-icon="map"></i><strong>Lageplan</strong><span>2D</span></div><div class="map-actions"><button id="newHolding" class="mini new-holding" aria-pressed="false" title="Haltung über zwei Sohlenpunkte anlegen"><i data-icon="plus"></i> Neue Haltung</button><button id="textToggle" class="mini active" title="DXF-Beschriftungen ein- oder ausblenden" aria-pressed="true"><i data-icon="text"></i> Beschriftungen</button><button id="fit" class="mini" title="Gesamtausdehnung anzeigen"><i data-icon="fit"></i> Einpassen</button></div></div>
+    <div class="map-frame">
+      <canvas id="canvas" tabindex="0" aria-label="Lageplan. Pfeiltasten verschieben den Ausschnitt, Plus und Minus ändern den Maßstab."></canvas>
+      <div class="map-chip"><span></span><b>Originalkoordinaten</b><small>Planansicht</small></div>
+      <div id="pointPickBar" class="point-pick-bar" hidden>
+        <div><strong id="pointPickTitle"></strong><small id="pointPickSubtitle">Markierten Messpunkt anklicken</small></div>
+        <button id="cancelPointPick" class="secondary">Abbrechen</button>
+      </div>
+      <div class="map-controls">
+        <div class="north"><i data-icon="north"></i><b>N</b></div>
+        <div class="zoom"><button id="in" aria-label="Vergrößern">+</button><button id="out" aria-label="Verkleinern">−</button></div>
+        <button id="homeView" class="homeview" title="Zum Startausschnitt" aria-label="Zum Startausschnitt"><i data-icon="target"></i></button>
+      </div>
+      <div class="map-empty" id="mapEmpty" hidden><div class="empty-map-icon" data-icon="map"></div><h2>Projekt beginnen</h2><p>Öffne eine Projektdatei oder importiere deine Messdaten.</p><div class="empty-actions">
+        <button id="emptyOpen" class="primary"><i data-icon="folder"></i>Projekt öffnen</button>
+        <button id="emptyImport" class="secondary"><i data-icon="upload"></i>Dateien importieren</button>
+        <button id="emptyDemo" class="link">Beispielprojekt anzeigen</button>
+      </div></div>
+      <div id="scale" class="map-scale"></div>
+      <div id="osmCredit" class="osm-credit" hidden><span id="osmStatus" role="status"></span> <a id="osmProvider" target="_blank" rel="noopener noreferrer"></a></div>
+      <button id="overview" class="overview" title="Übersicht · Gesamtausdehnung anzeigen" aria-label="Gesamtausdehnung anzeigen"><canvas id="overviewCanvas" width="136" height="82"></canvas><span>ÜBERSICHT</span></button>
+    </div>
+    <div class="checks">
+      <div class="check-tabs" role="group" aria-label="Prüfansichten">
+        <button data-tab="checks" class="current"><i data-icon="check"></i>Prüfliste <span id="checkCount"></span></button>
+        <button data-tab="files"><i data-icon="file"></i>Importquellen</button>
+        <button data-tab="profile"><i data-icon="profile"></i>Längsschnitt</button>
+        <button id="collapse" class="collapse icon-btn" aria-label="Prüfbereich ein- oder ausklappen"><i data-icon="chevron"></i></button>
+      </div>
+      <div id="checksBody" class="checks-body"></div>
+    </div>
+  </section>
+  <aside class="right">
+    <div class="side-head"><span class="eyebrow">INSPEKTOR</span><i data-icon="inspect"></i></div>
+    <div class="side-title">Eigenschaften</div>
+    <div id="details" class="details"></div>
+  </aside>
+</main>
+<footer class="footer"><div><span class="footer-ready"></span><strong>Lokales Projekt</strong><span class="foot-divider"></span><span id="footerMode">Messdaten und Entwässerung</span></div><div><span id="cursor"></span><span class="foot-divider"></span><span>Rink ISYBAU</span></div></footer>
+<input type="file" id="files" accept=".asc,.ascii,.txt,.csv,.dxf,.xml,.zip" multiple hidden>
+<input type="file" id="projectFile" accept=".rink,.json,application/json" hidden>
+<dialog id="dialog" aria-labelledby="modalTitle"></dialog>
+<div id="toast" role="status" hidden></div>
+<!-- Bibliothekslizenzen stehen in LIZENZEN.txt. -->
+<script src="vendor/proj4.js"></script>
+<script src="vendor/fflate.js"></script>
+<script src="data/isybau-codes.js"></script>
+<script src="js/geoatelier.js"></script>
+<script src="js/rink-core.js"></script>
+<script src="js/rink-xml.js"></script>
+<script src="js/rink-zip.js"></script>
+<script src="js/rink-osm.js"></script>
+<script src="js/rink-map.js"></script>
+<script src="js/rink-profile.js"></script>
+<script src="js/rink-export.js"></script>
+<script src="js/rink-isybau.js"></script>
+<script src="js/rink-exchange-ui.js"></script>
+<script src="data/demo-sources.js"></script>
+<script src="js/rink-ui.js"></script>
+</body>
+</html>
