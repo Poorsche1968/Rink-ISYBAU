@@ -27,10 +27,18 @@ function showIsybauOptions() {
     <label class="form-field">Erstellungsdatum<input name="date" type="date" value="${esc(v.date||localDate())}" required></label>
     <label class="form-field">Bearbeitungsstand<input name="revision" type="date" value="${esc(v.revision||'')}" required></label>
     ${field('heightCrs','Höhenbezug (optional)','maxlength="30"')}
-    ${field('property','Liegenschaftsnummer (XML 2013)','maxlength="20"')}
-    ${field('propertyName','Liegenschaftsbezeichnung (XML 2013)','maxlength="255"')}
+    ${field('property','Liegenschaftsnummer (XML 2006/2013)','maxlength="20"')}
+    ${field('propertyName','Liegenschaftsbezeichnung (XML 2006/2013)','maxlength="255"')}
+    <label class="form-field">Entwässerungsart für Kanten ohne eigene Angabe<select name="drainageDefault">
+      ${option('','Offen lassen',v.drainageDefault||'')}
+      ${Object.entries(isybauCodes['2024'].EntwaesserungsartType).map(([k,n])=>option(k,k+' · '+n,v.drainageDefault)).join('')}</select></label>
+    <label class="form-field">Exportumfang<select name="nodeScope">
+      ${option('all','Alle Entwässerungsknoten und Kanten',v.nodeScope||'all')}
+      ${option('omit-free-rap','Ohne unverknüpfte Rohrdurchlasspunkte',v.nodeScope)}
+      ${option('network','Nur Kanten und ihre Zulauf- und Ablaufknoten',v.nodeScope)}</select></label>
   </div>
   <p>Ausgabe von Knoten und Kanten als Stammdaten. Projektbezug ${esc(isybauCrs(project)||'noch offen')}.</p>
+  <label class="checkbox"><input type="checkbox" name="requireHydraulics" value="yes" ${v.requireHydraulics==='yes'?'checked':''}> Auftrag verlangt zusätzlich Hydraulikdaten</label>
   ${project.confirmed?'':'<button type="button" class="secondary" data-exchange="crs-options">Projektbezug bestätigen</button>'}
   </form>`,cancelButton+'<button type="submit" form="isybauForm" class="primary">Export prüfen</button>');
 }
@@ -89,7 +97,11 @@ function exchangeClick(button) {
     try {
       const preview=makeIsybau(project,analysis,exchangeOptions);
       const xml=isybauXml(preview);
-      project.exportSettings={...exchangeOptions};dirty=true;
+      if(JSON.stringify(project.exportSettings)!==JSON.stringify(exchangeOptions)) {
+        recordEdit('Änderung der Exportvorgaben');
+        project.exportSettings={...exchangeOptions};
+        render();
+      }
       saveFile(safeBaseName(project.title)+'-ISYBAU-'+exchangeOptions.year+'.xml',new Blob([xml],{type:'application/xml'}));
       dlg.close();
     } catch(e) {modalError(e.message);}

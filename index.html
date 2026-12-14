@@ -11,7 +11,7 @@
 <body>
 <header class="top">
   <div class="brand"><div id="brandLogo" class="logomark" data-icon="logo"></div><div>Rink <b>ISYBAU</b><small>Vermessung &amp; Entwässerung</small></div></div>
-  <div class="project-top"><small>PROJEKT</small><span id="projectName"></span></div>
+  <div class="project-top"><small>PROJEKT</small><button id="editProjectName" type="button" title="Projektnamen ändern"><span id="projectName"></span><i data-icon="pencil"></i></button></div>
   <div class="top-actions">
     <button id="open" class="top-subtle"><i data-icon="folder"></i><span>Öffnen</span></button>
     <button id="save" class="top-subtle"><i data-icon="save"></i><span>Speichern</span></button>
@@ -21,6 +21,8 @@
 <div class="ribbon">
   <div class="breadcrumb"><i data-icon="layers"></i> Arbeitsbereich <span>/</span> <strong>Plan &amp; Import</strong></div>
   <div class="ribbon-actions">
+    <button id="undoEdit" type="button" class="ribbon-btn" aria-label="Rückgängig" title="Letzte Bearbeitung rückgängig machen" disabled><i data-icon="undo"></i></button>
+    <button id="redoEdit" type="button" class="ribbon-btn" aria-label="Wiederholen" title="Zurückgenommene Bearbeitung wiederholen" disabled><i data-icon="redo"></i></button>
     <button id="crs" class="status-button"><span class="status-dot"></span><span id="crsLabel"></span></button>
     <button id="osm" class="ribbon-btn" aria-pressed="false" title="Optionaler Online-Kartenhintergrund"><span class="switch"></span> Karte</button>
     <button id="settings" class="ribbon-btn" aria-label="Einstellungen" title="Einstellungen"><i data-icon="settings"></i></button>
@@ -59,7 +61,7 @@
     </div>
     <div class="checks">
       <div class="check-tabs" role="group" aria-label="Prüfansichten">
-        <button data-tab="checks" class="current"><i data-icon="check"></i>Prüfliste <span id="checkCount"></span></button>
+        <button data-tab="checks" class="current"><i data-icon="check"></i>Prüfliste <span id="checkCount" title="Offene Prüfpunkte"></span></button>
         <button data-tab="files"><i data-icon="file"></i>Importquellen</button>
         <button data-tab="profile"><i data-icon="profile"></i>Längsschnitt</button>
         <button id="collapse" class="collapse icon-btn" aria-label="Prüfbereich ein- oder ausklappen"><i data-icon="chevron"></i></button>

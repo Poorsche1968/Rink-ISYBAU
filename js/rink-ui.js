@@ -19,6 +19,8 @@ const iconPaths={
   profile:'<path d="M4 4v16h17M6 14l5-4 4 3 5-7"/>',
   chevron:'<path d="m7 10 5 5 5-5"/>',
   next:'<path d="m9 6 6 6-6 6"/>',
+  undo:'<path d="M9 5 4 10l5 5M4 10h10a5 5 0 0 1 0 10h-2"/>',
+  redo:'<path d="m15 5 5 5-5 5m5-5H10a5 5 0 0 0 0 10h2"/>',
   inspect:'<path d="M3 4h18v16H3zm11 0v16m3-11h1m-1 4h1"/>',
   line:'<path d="m6 18 12-12"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/>',
   plus:'<path d="M12 5v14M5 12h14"/>',
@@ -29,6 +31,9 @@ document.querySelectorAll('[data-icon]').forEach(e=>{e.innerHTML=icon(e.dataset.
 const $=id=>document.getElementById(id);
 let project, analysis, selected='', labels=true, tab='checks', hiddenCodes=new Set(), hiddenLayers=new Set(), toastTimer, pending=[], issues=[], index=0, dirty=false;
 let pointPick=null, pendingArchives=[];
+const editHistory=[], redoHistory=[];
+const historyLimit=5;
+let editRevision=0, savedRevision=0, nextRevision=0;
 const logoStorageKey='rink-isybau.public.brand-logo.v1';
 const logoBackgroundKey='rink-isybau.public.brand-background.v1';
 const logoLimit=1024*1024;
@@ -94,8 +99,44 @@ function toast(text) {
   toastTimer=setTimeout(()=>{$('toast').hidden=true;},3900);
 }
 function refreshData() {analysis=analyse(project);render();}
+function snapshotEdit(label,capturePreferences) {
+  // Shallow copies retain the imported source data and isolate the collections that edits mutate.
+  const snapshot={...project,datasets:[...project.datasets],plans:[...project.plans],
+    pointChoices:{...project.pointChoices},pointEdits:{...project.pointEdits},
+    lineEdits:{...project.lineEdits},accepted:{...project.accepted}};
+  return {snapshot,label,selected,revision:editRevision,capturePreferences,restorePreferences:capturePreferences?.()};
+}
+function recordEdit(label,capturePreferences) {
+  editHistory.push(snapshotEdit(label,capturePreferences));
+  if(editHistory.length>historyLimit) editHistory.shift();
+  redoHistory.length=0;
+  editRevision=++nextRevision;
+  dirty=true;
+}
+function navigateEdits(from,to,message) {
+  const entry=from.pop();
+  if(!entry) return;
+  to.push(snapshotEdit(entry.label,entry.capturePreferences));
+  project=entry.snapshot;
+  editRevision=entry.revision;
+  dirty=editRevision!==savedRevision;
+  entry.restorePreferences?.();
+  exchangeOptions=null;
+  pointPick=null;
+  analysis=analyse(project);
+  selected=analysis.byId.has(entry.selected)?entry.selected:'';
+  render();
+  toast(`${entry.label} ${message}.`);
+}
 function render() {
   $('projectName').textContent=project.title;
+  $('editProjectName').setAttribute('aria-label',`Projektnamen ändern · ${project.title}`);
+  const undo=$('undoEdit'), lastEdit=editHistory.at(-1);
+  undo.disabled=!lastEdit;
+  undo.title=lastEdit?`${lastEdit.label} rückgängig machen`:'Keine Bearbeitung zum Rückgängigmachen';
+  const redo=$('redoEdit'), nextEdit=redoHistory.at(-1);
+  redo.disabled=!nextEdit;
+  redo.title=nextEdit?`${nextEdit.label} wiederholen`:'Keine zurückgenommene Bearbeitung zum Wiederholen';
   renderLogo();
   $('crsLabel').textContent=project.confirmed?`EPSG:${project.crs}${project.prefix?' · mit Präfix':''}`:project.crs?`UTM / GK · Bezug prüfen`:'Bezugssystem offen';
   $('crs').querySelector('.status-dot').classList.toggle('good',project.confirmed);
@@ -109,7 +150,7 @@ function render() {
   const shownEntities=entities.filter(e=>!hiddenLayers.has(e.layer));
   $('mapEmpty').hidden=!!(activePoints.length||entities.length);
   $('overview').hidden=!activePoints.length&&!entities.length;
-  $('checkCount').textContent=checks.length;
+  $('checkCount').textContent=checks.filter(check=>isOpenCheck(check.group)).length;
   $('textToggle').classList.toggle('active',labels);
   $('textToggle').setAttribute('aria-pressed',String(labels));
   $('pointPickBar').hidden=!picking;
@@ -150,7 +191,8 @@ function selectObject(id,focus=false,force=false) {
 }
 function renderLayers() {
   const points=analysis.activePoints;
-  const values=[...new Set([...Object.keys(codes).sort((a,b)=>['5200','5280','5281','5300','4020','4100'].indexOf(a)-['5200','5280','5281','5300','4020','4100'].indexOf(b)),...points.map(p=>p.code)])];
+  const standardCodes=['5200','5280','5281','5300','4020','4031','4100'];
+  const values=[...new Set([...standardCodes,...points.map(p=>p.code)])];
   const countBy=(xs,key)=>xs.reduce((obj,x)=>obj.set(x[key],(obj.get(x[key])||0)+1),new Map());
   const counts=countBy(points,'code');
   const layerCounts=countBy(analysis.entities.filter(e=>!e.blockPart&&!e.xml&&!e.native),'layer');
@@ -189,9 +231,16 @@ function renderChecks() {
     }).join(''):'<div class="checks-empty">Der Import ergänzt die Originaldateien.</div>';
     return;
   }
-  const weight=c=>c.group==='Gefälle'?0:c.group==='Geometrie'?1:c.group==='Beschriftung'?2:c.group==='Hinweis'?4:3;
+  const weights={'Gefälle':0,'Geometrie':1,'Beschriftung':2,'Geprüft':4,'Hinweis':5};
+  const weight=c=>weights[c.group]??3;
   const checks=[...analysis.checks].sort((a,b)=>weight(a)-weight(b));
-  $('checksBody').innerHTML=checks.length?checks.map(c=>`<button class="check-row" ${c.id?`data-${c.pointComparison?'compare-point':'select'}="${esc(c.id)}"`:'disabled'} title="${esc(c.info)}"><span class="tag${c.group==='Hinweis'?' blue':''}">${esc(c.group)}</span><span class="summary">${esc(c.title)}</span><span class="muted">${esc(c.info)}</span>${icon('next')}</button>`).join(''):'<div class="checks-empty">Keine Prüfhinweise vorhanden.</div>';
+  const checkTone={'Geprüft':' green','Hinweis':' blue'};
+  const action=c=>{
+    if(c.action?.type==='shaft-pairs') return `data-check-shaft="${esc(c.action.id)}"`;
+    if(c.action?.type==='line-ends') return `data-check-line="${esc(c.id)}" data-check-end="${c.action.end}"`;
+    return c.id?`data-${c.pointComparison?'compare-point':'select'}="${esc(c.id)}"`:'disabled';
+  };
+  $('checksBody').innerHTML=checks.length?checks.map(c=>`<button class="check-row" ${action(c)} title="${esc(c.info)}"><span class="tag${checkTone[c.group]||''}">${esc(c.group)}</span><span class="summary">${esc(c.title)}</span><span class="muted">${esc(c.info)}</span>${icon(c.action||c.pointComparison?'pencil':'next')}</button>`).join(''):'<div class="checks-empty">Keine Prüfhinweise vorhanden.</div>';
 }
 function importSources() {return [...project.datasets,...project.plans,...(project.archives||[])];}
 function confirmSourceRemoval(id) {
@@ -206,14 +255,18 @@ function confirmSourceRemoval(id) {
 function removeSource(id) {
   const file=importSources().find(f=>f.id===id);
   if(!file) return;
+  recordEdit('Entfernen der Importquelle');
   const removedPoints=new Set((file.points||[]).map(p=>p.id));
   const removedGeometry=new Set([...(file.entities||[]),...(file.xmlGeometry||[])].map(e=>e.id));
+  const lastVertices=new Map();
   for(const line of analysis.entities) if(line.native) {
     const edit=editForLine(project,line.id);
     const assigned=[line.holding.start,line.holding.end,edit.start,edit.end];
     if(assigned.some(key=>removedPoints.has(key)||removedPoints.has(analysis.projectPoint(analysis.byId.get(key))?.id)))
-      line.holding.lastVertices=line.vertices;
+      lastVertices.set(line.id,line.vertices);
   }
+  if(lastVertices.size) project.holdings=project.holdings.map(h=>
+    lastVertices.has(h.id)?{...h,lastVertices:lastVertices.get(h.id)}:h);
   project.datasets=project.datasets.filter(d=>d.id!==id);
   project.plans=project.plans.filter(d=>d.id!==id);
   if(project.archives) project.archives=project.archives.filter(d=>d.id!==id);
@@ -225,9 +278,11 @@ function removeSource(id) {
   project.excludedPoints=[...excluded];
   for(const num of Object.keys(project.pointChoices||{})) if(removedPoints.has(project.pointChoices[num])) delete project.pointChoices[num];
   for(const key of removedPoints) delete (project.pointEdits||{})[key];
+  if(project.shaftPairEdits) project.shaftPairEdits=Object.fromEntries(
+    Object.entries(project.shaftPairEdits).filter(([id])=>!removedPoints.has(id)));
   for(const key of removedGeometry) delete (project.lineEdits||{})[key];
   for(const [key,value] of Object.entries(project.accepted)) if(removedGeometry.has(key)||removedGeometry.has(value)) delete project.accepted[key];
-  dirty=true;pointPick=null;dlg.close();refreshData();
+  pointPick=null;dlg.close();refreshData();
   if(!analysis.byId.has(selected)) selected='';
   map.setHome(null);map.fit();render();
   toast('Importquelle aus dem Projekt entfernt.');
@@ -284,13 +339,14 @@ function renderDetails() {
   const handle=p.handle?` · #${p.handle}`:'';
   let relation='';
   if(link) {
-    relation=heading('LINIENZUORDNUNG')+props([['Treffer',link.candidates.length],['Suchabstand',fmt(project.range)+' m'],['Textabstand',fmt(link.choice.d,3)+' m'],['Status',link.accepted?'Bestätigt':link.candidates.length>1?'Bitte bestätigen':'Vorschlag']])+
+    relation=heading('LINIENZUORDNUNG')+props([['Treffer',link.candidates.length],['Suchabstand',fmt(link.range)+' m'],['Textabstand',fmt(link.choice.d,3)+' m'],['Status',link.accepted?'Bestätigt':link.candidates.length>1?'Bitte bestätigen':'Vorschlag']])+
       objectLink(link.choice.line);
     if(link.candidates.length>1) relation+=`<form id="association"><label class="form-field">Linie auswählen<select name="line">${link.candidates.map(c=>`<option value="${esc(c.line.id)}" ${c===link.choice?'selected':''}>${esc(c.line.layer+' #'+(c.line.handle||'–'))} · ${fmt(c.d,3)} m</option>`).join('')}</select></label><button class="secondary" type="submit">Treffer bestätigen</button></form>`;
   } else if(fromLine) {
     relation=heading(allLinks.length>1?'BESCHRIFTUNGEN':'BESCHRIFTUNG')+props([['Textabstand',fmt(fromLine.choice.d,3)+' m'],['Suchabstand',fmt(project.range)+' m']])+allLinks.map(a=>objectLink(a.label)).join('');
   }
-  const pipe=linked?.label||pipeLabel(p);
+  const pipe=linked?.label||pipeLabel(p,project.pipeMaterials);
+  const suggested=linePipeValues(analysis.byLine.get(geometry.id));
   const attributes=geometry.holding||geometry.attributes||{};
   const blockAttributes=p.blockAttributes?.length?heading('BLOCKATTRIBUTE')+props(p.blockAttributes.flatMap(a=>{
     const qualifier=[a.type==='ATTDEF'?(a.constant?'Konstante':'Vorgabe'):'',a.invisible?'unsichtbar':''].filter(Boolean).join(', ');
@@ -315,11 +371,15 @@ function renderDetails() {
       </div>`:'')+
     (flow?renderFlow(flow,ends)+heading('ROHRANGABEN')+props([
       ['Kennung',geometry.object],
-      ['Material',attributes.material||pipe?.material||'Offen'],
-      ['Durchmesser',Number.isFinite(attributes.diameter??pipe?.diameter)?String(attributes.diameter??pipe.diameter).replace('.',',')+' mm':'Offen'],
+      ['Material',attributes.material||suggested.material||'Offen'],
+      ['Durchmesser',Number.isFinite(attributes.diameter??suggested.diameter)?String(attributes.diameter??suggested.diameter).replace('.',',')+' mm':'Offen'],
       ['Art',(attributes.kind??(geometry.layer.toLowerCase()==='rohrdurchlass'?'1':'0'))==='1'?'Anschlussleitung':'Haltung']
     ])+`<button class="link" data-confirm-remove="${esc(geometry.id)}">Haltung entfernen</button>`:'')+
-    (pipe?heading('ROHRANGABEN AUS DXF')+props([['Material',pipe.material],['Durchmesser',pipe.diameter+' mm'],['DXF-Länge horizontal',length===null?'–':fmt(length,3)+' m']]):'')+
+    (pipe?heading('ROHRANGABEN AUS DXF')+props([
+      ['Material',pipe.material||(pipe.materialCode?`Offen · ${pipe.materialCode}`:'Offen')],
+      ['Durchmesser',pipe.diameter===null?'Offen':pipe.diameter+' mm'],
+      ...(pipe.combined?[['Status','Mehrere Rohrangaben · bitte zuordnen']]:[]),
+      ['DXF-Länge horizontal',length===null?'–':fmt(length,3)+' m']]):'')+
     relation+
     (p.native?'':
       heading(p.xml?'XML-GEOMETRIE':'ZEICHNUNG')+props([['Ebene',p.layer],['Datei',p.source],
@@ -387,6 +447,19 @@ function showCodeNameEditor(code) {
 function applyCodeName(form) {
   const code=String(form.get('pointCode')||''), name=String(form.get('codeName')||'').trim();
   if(!code||name.length>80) return modalError('Die Bezeichnung darf höchstens 80 Zeichen enthalten.');
+  const previousName=storedCodeNames.get(code);
+  if((project.pointCodeNames?.[code]||'')===name&&(previousName||'')===name) {
+    dlg.close();
+    return;
+  }
+  recordEdit('Änderung der Punktcode-Bezeichnung',()=>{
+    const savedName=storedCodeNames.get(code);
+    return ()=>{
+      if(savedName===undefined) storedCodeNames.delete(code);
+      else storedCodeNames.set(code,savedName);
+      try {globalThis.localStorage.setItem(codeNameStorageKey,JSON.stringify(Object.fromEntries(storedCodeNames)));} catch {}
+    };
+  });
   project.pointCodeNames={...project.pointCodeNames};
   if(name) {
     project.pointCodeNames={...project.pointCodeNames,[code]:name};
@@ -400,7 +473,6 @@ function applyCodeName(form) {
     globalThis.localStorage.setItem(codeNameStorageKey,JSON.stringify(Object.fromEntries(storedCodeNames)));
     cached=true;
   } catch {}
-  dirty=true;
   dlg.close();
   render();
   toast(cached?'Punktcode-Bezeichnung lokal gespeichert.':'Punktcode-Bezeichnung geändert. Bitte die Projektdatei speichern.');
@@ -408,17 +480,19 @@ function applyCodeName(form) {
 function showPointComparison(id) {
   const comparison=analysis.duplicates.get(id);
   if(!comparison) return;
-  const {items,available,chosen,fieldsChanged}=comparison;
+  const {items,available,chosen,fieldsChanged,automatic,manual}=comparison;
   const active=new Set(available.map(p=>p.id));
   const columns=row=>items.map(row).join('');
   const location=p=>`${/\.xml$/i.test(p.source)?'Datensatz':'Zeile'} ${p.line}`;
   const value=(p,key)=>{
     if(key==='code') return p.code||'–';
+    if(p.originalPoint&&p[key]!==p.originalPoint[key]) return p[key]??'–';
     const raw=p.raw?.[p.role==='Sohle'?'s'+key:key];
     return typeof raw==='string'&&raw!==''?raw:p[key]??'–';
   };
   dialog(`Punktwerte vergleichen · ${items[0].num}`,`
-    <p>Wähle den Projektpunkt für Plan, Berechnungen und Export. Entfernte Dubletten lassen sich hier wiederherstellen. Die Originalzeilen bleiben in der Importquelle erhalten.</p>
+    <p>Gleicher Messpunkt: „Wert verwenden“. Verschiedene Messpunkte mit derselben Nummer: „Neue Nummer“. Die Originalzeilen bleiben erhalten.</p>
+    ${automatic?'<p>Koordinaten und Höhe stammen aus der Originalmessung. Die CSV liefert die Zuordnung von Deckel und Sohle.</p>':''}
     <div class="table-box point-comparison"><table>
     <thead><tr><th scope="col">Punktwert</th>${columns(p=>`<th scope="col">${esc(p.source)}
       <small>${esc(location(p))} · ${esc(p.role)}</small></th>`)}</tr></thead>
@@ -426,20 +500,24 @@ function showPointComparison(id) {
       <th scope="row">${esc(fields[key])}</th>${columns(p=>`<td>${esc(value(p,key))}</td>`)}</tr>`).join('')}
     <tr><th scope="row">Projektpunkt</th>${columns(p=>`<td>${!active.has(p.id)?'<span class="tag blue">Entfernt</span>':p.id===chosen?.id?'<span class="tag green">Im Projekt</span>':
       `<button class="secondary" data-use-point="${esc(p.id)}">Wert verwenden</button>`}</td>`)}</tr>
+    <tr><th scope="row">Eigene Punktnummer</th>${columns(p=>`<td>${active.has(p.id)&&p.role!=='ISYBAU-Geometrie'?
+      `<button class="secondary" data-renumber-point="${esc(p.id)}">Neue Nummer</button>`:'–'}</td>`)}</tr>
     <tr><th scope="row">Dublette</th>${columns(p=>`<td>${!active.has(p.id)?
       `<button class="secondary" data-restore-point="${esc(p.id)}">Wiederherstellen</button>`:p.id!==chosen?.id&&available.length>1?
       `<button class="secondary" data-exclude-point="${esc(p.id)}">Entfernen</button>`:'–'}</td>`)}</tr>
     </tbody></table></div>`,
-    (chosen&&available.length>1?`<button class="secondary" data-reset-point="${esc(chosen.id)}">Auswahl zurücksetzen</button>
+    (chosen&&available.length>1?`${manual?`<button class="secondary" data-reset-point="${esc(chosen.id)}">Auswahl zurücksetzen</button>`:''}
       <button class="primary" data-keep-point="${esc(chosen.id)}">Nur gewählten Wert behalten</button>`:'')+cancelButton);
 }
 function setProjectPoint(id,reset=false) {
   const comparison=analysis.duplicates.get(id);
   const p=comparison?.available.find(q=>q.id===id);
   if(!p) return;
+  const savedChoice=project.pointChoices?.[p.num];
+  if(reset?!savedChoice:savedChoice===id) return;
+  recordEdit(reset?'Zurücksetzen der Punktwahl':'Punktwahl');
   project.pointChoices={...project.pointChoices,[p.num]:p.id};
   if(reset) delete project.pointChoices[p.num];
-  dirty=true;
   selected=id;
   hiddenCodes.delete(p.code);
   map.focus(p);
@@ -455,11 +533,106 @@ function updateDuplicates(id,action) {
   if(action==='restore') excluded.delete(id);
   if(action==='exclude'&&available.length>1&&chosen?.id!==id&&available.some(p=>p.id===id)) excluded.add(id);
   if(action==='keep'&&chosen?.id===id) for(const p of available) if(p.id!==id) excluded.add(p.id);
+  const previous=project.excludedPoints||[];
+  if(excluded.size===previous.length&&previous.every(point=>excluded.has(point))) return;
+  recordEdit('Bearbeitung der Dubletten');
   project.excludedPoints=[...excluded];
-  dirty=true;pointPick=null;refreshData();
+  pointPick=null;refreshData();
   selected=analysis.projectPoint(analysis.byId.get(id))?.id||'';
   render();showPointComparison(id);
   toast(action==='restore'?'Originaleintrag wieder im Projekt verfügbar.':'Dubletten aus der Projektnutzung entfernt.');
+}
+function showPointRenumber(id) {
+  const p=analysis.duplicates.get(id)?.available.find(item=>item.id===id);
+  if(!p||p.role==='ISYBAU-Geometrie') return;
+  dialog('Eigene Punktnummer vergeben',`<form id="renumberPointForm">
+    <input type="hidden" name="pointId" value="${esc(id)}">
+    <p>${esc(p.source)} · Zeile ${p.line} · Code ${esc(p.code)} · R ${fmt(p.x,3)} · H ${fmt(p.y,3)} · Höhe ${fmt(p.z,3)} m</p>
+    <label class="form-field">Neue Punktnummer<input name="pointNumber" type="text" maxlength="30" required autofocus></label>
+    <p>Der Messpunkt wird unter dieser Nummer eigenständig im Projekt geführt.</p>
+    <div id="modalError" class="error" role="alert"></div></form>`,
+    `<button class="secondary" data-compare-point="${esc(id)}">Zurück zum Vergleich</button>`+cancelButton+
+    '<button type="submit" form="renumberPointForm" class="primary">Nummer übernehmen</button>',true);
+}
+function applyPointRenumber(form) {
+  const id=String(form.get('pointId')||''), group=analysis.duplicates.get(id);
+  const p=group?.available.find(item=>item.id===id);
+  if(!p||p.role==='ISYBAU-Geometrie') return;
+  const num=String(form.get('pointNumber')||'').trim();
+  if(!num||num.length>30||/[\x00-\x1f]/.test(num)) return modalError('Gib eine Punktnummer mit 1 bis 30 Zeichen ein.');
+  if([...analysis.byId.values()].some(q=>!q.vertices&&q.role!=='ISYBAU-Geometrie'&&
+    q.num&&holdingKey(q.num)===holdingKey(num))) return modalError('Diese Punktnummer ist bereits vergeben.');
+  recordEdit('Neue Punktnummer vergeben');
+  const {code,x,y,z,isybauKind,isybauAttr}=p;
+  project.pointEdits={...project.pointEdits,[id]:{num,code,x,y,z,isybauKind,isybauAttr}};
+  if(project.pointChoices?.[p.num]===id) delete project.pointChoices[p.num];
+  pointPick=null;dlg.close();refreshData();selectObject(id,true);
+  const remaining=group.items.find(q=>q.id!==id&&analysis.duplicates.has(q.id));
+  if(remaining) showPointComparison(remaining.id);
+  toast(`Punkt ${num} übernommen.`);
+}
+const pairPointName=p=>p?.num||'Punkt fehlt';
+function showShaftGroup(id) {
+  const rows=analysis.shaftGroups.get(id);
+  if(!rows) return;
+  const table=rows.map(row=>{
+    const before=`${pairPointName(row.lid)} → ${pairPointName(row.sole)}`;
+    const after=`${pairPointName(row.a)} → ${pairPointName(row.b)}`;
+    const distanceText=row.valid?`${fmt(distance(pointXY(row.a),pointXY(row.b)),3)} m`:'–';
+    const status=row.omitted?'Ausgelassen':row.correction?'Korrigiert':'Aus CSV';
+    return `<tr><td>${esc(row.source)}<small>Zeile ${row.line}</small></td>
+      <td>${esc(before)}</td><td>${esc(after)}</td><td>${distanceText}</td><td>${status}</td>
+      <td><button class="secondary" data-edit-shaft-row="${esc(row.id)}" data-shaft-group="${esc(id)}">Bearbeiten</button>
+        <button class="secondary" data-toggle-shaft-row="${esc(row.id)}" data-shaft-group="${esc(id)}">${row.omitted?'Wieder verwenden':'Auslassen'}</button></td></tr>`;
+  }).join('');
+  dialog('Deckel-Sohlen-Zuordnungen korrigieren',
+    `<p>Prüfe, welche Deckel und Sohlen zusammengehören. Du kannst einen Eintrag ändern oder aus der Projektnutzung nehmen. Die CSV bleibt erhalten.</p>
+    <div class="table-box"><table><thead><tr><th>Quelle</th><th>CSV-Paar</th><th>Projektpaar</th><th>Abstand</th><th>Status</th><th>Aktion</th></tr></thead>
+    <tbody>${table}</tbody></table></div>`,cancelButton);
+}
+function showShaftRowEdit(id,group) {
+  const row=analysis.shaftRows.get(id);
+  if(!row) return;
+  const options=(name,label,code,current,position)=>{
+    const sorted=analysis.activePoints.filter(p=>p.code===code&&p.role!=='ISYBAU-Geometrie'&&p.num&&
+      (!analysis.duplicates.get(p.id)?.conflict||analysis.duplicates.get(p.id)?.chosen))
+      .map(p=>({p,d:distance(pointXY(p),pointXY(position))})).sort((a,b)=>a.d-b.d);
+    return `<label class="form-field">${label}<select name="${name}" required><option value="">Bitte auswählen</option>
+      ${sorted.map(({p,d})=>`<option value="${esc(p.id)}" ${p.id===current?.id?'selected':''}>
+        ${esc(p.num)} · H ${fmt(p.z,3)} m · ${fmt(d,3)} m · ${esc(p.source)} (Z. ${p.line})
+      </option>`).join('')}</select></label>`;
+  };
+  dialog('Deckel und Sohle zuordnen',`<form id="shaftPairForm">
+    <input type="hidden" name="rowId" value="${esc(id)}"><input type="hidden" name="groupId" value="${esc(group)}">
+    <p>${esc(row.source)} · Zeile ${row.line}</p>
+    ${options('deck','Deckel (5200)','5200',row.a,row.b||row.sole)}
+    ${options('sole','Sohle (5280)','5280',row.b,row.a||row.lid)}
+    <div id="modalError" class="error" role="alert"></div></form>`,
+    (row.correction?`<button class="secondary" data-reset-shaft-row="${esc(id)}" data-shaft-group="${esc(group)}">CSV-Zuordnung wiederherstellen</button>`:'')+
+    `<button class="secondary" data-check-shaft="${esc(group)}">Zurück</button>`+
+    '<button type="submit" form="shaftPairForm" class="primary">Übernehmen</button>');
+}
+function updateShaftRow(id,group,correction) {
+  if(!analysis.shaftRows.has(id)) return;
+  recordEdit('Deckel-Sohlen-Zuordnung bearbeiten');
+  project.shaftPairEdits={...project.shaftPairEdits};
+  if(correction&&Object.keys(correction).length) project.shaftPairEdits[id]=correction;
+  else delete project.shaftPairEdits[id];
+  refreshData();
+  const next=analysis.shaftGroups.has(group)?group:
+    [...analysis.shaftGroups].find(([,rows])=>rows.some(row=>row.id===id))?.[0];
+  if(next) showShaftGroup(next);
+  else dlg.close();
+}
+function applyShaftRowEdit(form) {
+  const row=String(form.get('rowId')||''),group=String(form.get('groupId')||'');
+  const point=key=>analysis.projectPoint(analysis.byId.get(String(form.get(key)||'')));
+  const deck=point('deck'),sole=point('sole');
+  const valid=(p,code)=>p?.code===code&&p.num&&p.role!=='ISYBAU-Geometrie'&&
+    (!analysis.duplicates.get(p.id)?.conflict||analysis.duplicates.get(p.id)?.chosen);
+  if(!valid(deck,'5200')||!valid(sole,'5280')||deck.num===sole.num)
+    return modalError('Wähle einen eindeutigen Deckel und eine eindeutige Sohle mit verschiedenen Punktnummern.');
+  updateShaftRow(row,group,{deck:deck.id,sole:sole.id});
 }
 function showPointEditor(id) {
   const p=analysis.byId.get(id), duplicate=analysis.duplicates.get(id);
@@ -467,11 +640,17 @@ function showPointEditor(id) {
   const field=(key,label,value,mode='')=>`<label class="form-field">${esc(label)}
     <input type="text" name="${key}" ${mode} value="${esc(value)}"></label>`;
   const coord=(key,label)=>field(key,label,p[key]===null?'':String(p[key]).replace('.',','),'inputmode="decimal"');
+  const exportSelect=(key,label,choices,current)=>`<label class="form-field">${label}<select name="${key}">
+    ${Object.entries(choices).map(([code,text])=>`<option value="${esc(code)}" ${code===current?'selected':''}>${esc(text)}</option>`).join('')}
+    </select></label>`;
   dialog('Projektpunkt bearbeiten',`<form id="pointEditForm"><input type="hidden" name="pointId" value="${esc(id)}">
   <div class="fields-grid">${field('pointNumber','Punktnummer',p.num,'maxlength="120"')}
-    ${field('pointCode','Punktcode',p.code,'maxlength="40"')}${coord('x','Rechtswert')}${coord('y','Hochwert')}${coord('z','Höhe (m)')}</div>
+    ${field('pointCode','Punktcode',p.code,'maxlength="40"')}${coord('x','Rechtswert')}${coord('y','Hochwert')}${coord('z','Höhe (m)')}
+    ${isInletCode(p.code)?exportSelect('isybauKind','ISYBAU-Punktkennung',{'':'Allgemeiner Anschlusspunkt (AP)',SE:'Straßenablauf (SE)'},p.isybauKind||''):''}
+    ${Object.hasOwn(surveyedPointAttributes,p.code)?exportSelect('isybauAttr','Gemessener Punkt im ISYBAU-Export',
+      {'':p.code==='5300'?'Unbekannt (PAU)':'Anschlusspunkt (AP)',...surveyedPointAttributes[p.code]},p.isybauAttr||''):''}</div>
   <p>Originaldatei und Originalwerte bleiben erhalten.</p><div id="modalError" class="error" role="alert"></div></form>`,
-    (p.originalPoint?`<button class="secondary" data-restore-point="${esc(id)}">Originalwerte wiederherstellen</button>`:'')+cancelButton+
+    (p.originalPoint?`<button class="secondary" data-reset-point-edit="${esc(id)}">Originalwerte wiederherstellen</button>`:'')+cancelButton+
     '<button type="submit" form="pointEditForm" class="primary">Übernehmen</button>');
 }
 function applyPointEdit(form) {
@@ -486,24 +665,36 @@ function applyPointEdit(form) {
   if(num!==p.num&&num&&analysis.activePoints.some(q=>q.id!==id&&q.num.toLowerCase()===num.toLowerCase()))
     return modalError('Diese Punktnummer gehört bereits zu einem anderen Projektpunkt.');
   const edit={num,code,x,y,z};
+  if(code===p.code) {
+    const attr=form.get('isybauAttr')??p.isybauAttr;
+    const kind=form.get('isybauKind')??p.isybauKind;
+    if(attr&&Object.hasOwn(surveyedPointAttributes[code]||{},attr)) edit.isybauAttr=attr;
+    if(isInletCode(code)&&kind==='SE') edit.isybauKind=kind;
+  }
+  if(Object.keys(edit).every(key=>p[key]===edit[key])&&p.isybauKind===edit.isybauKind&&p.isybauAttr===edit.isybauAttr) {
+    dlg.close();
+    return;
+  }
+  recordEdit('Punktbearbeitung');
   project.pointEdits={...project.pointEdits};
   if(Object.keys(edit).every(k=>edit[k]===raw[k])) delete project.pointEdits[id];
   else {
     project.pointEdits[id]=edit;
     if(duplicate&&!duplicate.chosen&&raw.num) project.pointChoices={...project.pointChoices,[raw.num]:id};
   }
-  dirty=true;
   dlg.close();
   refreshData();
   hiddenCodes.delete(code);
   selectObject(id,true);
 }
-function updateLineEdit(id,edit) {
+function updateLineEdit(id,edit,label,nextHoldings=project.holdings) {
   const previous=editForLine(project,id);
   if(edit.start!==previous.start||edit.end!==previous.end) delete edit.deviationReview;
+  if(nextHoldings===project.holdings&&JSON.stringify(edit)===JSON.stringify(previous)) return;
+  recordEdit(label);
+  project.holdings=nextHoldings;
   project.lineEdits={...project.lineEdits,[id]:edit};
   if(!Object.keys(edit).length) delete project.lineEdits[id];
-  dirty=true;
   refreshData();
 }
 function toggleDeviationReview(id) {
@@ -512,7 +703,7 @@ function toggleDeviationReview(id) {
   const edit={...editForLine(project,id)};
   if(deviation.reviewed) delete edit.deviationReview;
   else edit.deviationReview=deviation.reviewKey;
-  updateLineEdit(id,edit);
+  updateLineEdit(id,edit,'Prüfstatus der DXF-Abweichung');
   toast(deviation.reviewed?'Prüfung zurückgenommen.':'DXF-Abweichung als geprüft markiert.');
 }
 function eligibleMapPoints() {
@@ -555,13 +746,12 @@ function addHolding(start,end) {
   let next=(project.holdings||[]).length+1, number;
   do {number='H-'+String(next++).padStart(3,'0');} while(used.has(holdingKey(number)));
   const holding={id:uid(),number,start:start.id,end:end.id};
-  project.holdings=[...(project.holdings||[]),holding];
   pointPick=null;
   selected=holding.id;
   hiddenLayers.delete('Haltungen');
   hiddenCodes.delete(start.code);
   hiddenCodes.delete(end.code);
-  updateLineEdit(holding.id,{direction:1});
+  updateLineEdit(holding.id,{direction:1},'Anlegen der Haltung',[...(project.holdings||[]),holding]);
   showLineEditor(holding.id);
 }
 function startPointPick(lineId,end) {
@@ -619,7 +809,7 @@ function assignMapPoint(id) {
   pointPick=null;
   if(dlg.open) dlg.close();
   hiddenCodes.delete(p.code);
-  updateLineEdit(lineId,{...editForLine(project,lineId),[key]:p.id});
+  updateLineEdit(lineId,{...editForLine(project,lineId),[key]:p.id},'Zuordnung des Sohlenpunkts');
   toast(`${p.num||'Messpunkt'} zugeordnet. Längen und Gefälle aktualisiert.`);
 }
 function viaField(value='') {
@@ -628,13 +818,13 @@ function viaField(value='') {
     ${viaOptions.map(p=>`<option value="${esc(p.id)}" ${p.id===value?'selected':''}>${esc(p.num||`Zeile ${p.line}`)} · ${esc(p.code)} · ${esc(p.source)} · ${p.line}</option>`).join('')}
     </select><button type="button" class="secondary" data-remove-via aria-label="Zwischenpunkt entfernen">${icon('close')}</button></div>`;
 }
-function showLineEditor(id) {
+function showLineEditor(id,focusEnd) {
   const line=analysis.byId.get(id), flow=analysis.flowByLine.get(id);
   if(!flow) return;
   const edit=editForLine(project,id), ends=analysis.endpoint.get(id);
   const holding=line.holding;
   const attributes=holding||line.attributes||{};
-  const label=analysis.byLine.get(id)?.[0]?.label;
+  const label=linePipeValues(analysis.byLine.get(id));
   const options=analysis.activePoints.filter(isSolePoint);
   viaOptions=options;
   const option=(value,label,current)=>`<option value="${esc(value)}" ${value===current?'selected':''}>${esc(label)}</option>`;
@@ -645,7 +835,7 @@ function showLineEditor(id) {
     const current=analysis.projectPoint(analysis.byId.get(edit[key]))?.id||edit[key]||'';
     const vertex=i===0?line.vertices[0]:line.vertices.at(-1);
     const candidates=options.map(p=>({p,d:distance(vertex,pointXY(p))})).sort((a,b)=>a.d-b.d);
-    return `<label class="form-field">${label}<select name="${key}">
+    return `<label class="form-field">${label}<select name="${key}" ${focusEnd===i?'autofocus':''}>
       ${option('',autoLabel,current)}
       ${current&&!options.some(p=>p.id===current)?option(current,'Manuelle Zuordnung prüfen',current):''}
       ${candidates.map(({p,d})=>option(p.id,`${pointName(p)} · ${p.code} · H ${fmt(p.z,3)} m · ${fmt(d,3)} m Abstand · ${p.source} (Z. ${p.line})`,current)).join('')}
@@ -657,8 +847,10 @@ function showLineEditor(id) {
     <label class="form-field">Kennung<input type="text" name="holdingNumber" value="${esc(line.object)}" maxlength="120" required></label>
     <label class="form-field">Material<input type="text" name="holdingMaterial" value="${esc(attributes.material||label?.material||'')}" maxlength="120"></label>
     <label class="form-field">Durchmesser (mm)<input type="text" inputmode="decimal" name="holdingDiameter" value="${esc(attributes.diameter??label?.diameter??'')}"></label>
+    <label class="form-field">Außendurchmesser (mm)<input type="number" min="1" max="99999" step="1" name="holdingOuterDiameter" value="${esc(attributes.outerDiameter??'')}"></label>
+    <label class="form-field">Frühere Kennung (optional)<input type="text" maxlength="30" name="holdingFormerName" value="${esc(attributes.formerName??'')}"></label>
     <label class="form-field">Kantenart<select name="holdingKind">${option('0','Haltung',attributes.kind??(line.layer.toLowerCase()==='rohrdurchlass'?'1':'0'))}${option('1','Anschlussleitung',attributes.kind??(line.layer.toLowerCase()==='rohrdurchlass'?'1':'0'))}</select></label>
-    <label class="form-field">Entwässerungsart<select name="holdingDrainage">${option('','Offen',attributes.drainage||'')}${Object.entries(isybauCodes['2024'].EntwaesserungsartType).map(([v,n])=>option(v,v+' · '+n,attributes.drainage)).join('')}</select></label>
+    <label class="form-field">Entwässerungsart<select name="holdingDrainage">${option('','Projektvorgabe verwenden',attributes.drainage||'')}${option('omit','Offen lassen',attributes.drainage)}${Object.entries(isybauCodes['2024'].EntwaesserungsartType).map(([v,n])=>option(v,v+' · '+n,attributes.drainage)).join('')}</select></label>
   </div>
   <div class="editor-fields">
     <label class="form-field">Fließrichtung<select name="direction">
@@ -669,12 +861,15 @@ function showLineEditor(id) {
     ${endpointField('start','Sohlenpunkt am Linienanfang',0)}
     ${endpointField('end','Sohlenpunkt am Linienende',1)}
   </div>
+  ${focusEnd===0||focusEnd===1?`<p>${esc(soleEndpointIssue(ends[focusEnd],flow.code,project.soleRange??defaultSoleRange)||flow.reason||'')}</p>
+    <button class="secondary" type="button" data-pick-line="${esc(id)}" data-pick-end="${focusEnd}">Linienende im Plan zuordnen</button>`:''}
   <details${edit.via?.length?' open':''}><summary>Gemessene Zwischenpunkte</summary>
     <p>Reihenfolge vom Linienanfang zum Linienende.</p><div id="holdingVia">${(edit.via||[]).map(id=>viaField(analysis.projectPoint(analysis.byId.get(id))?.id||id)).join('')}</div>
     <button class="secondary" type="button" id="addHoldingVia">Zwischenpunkt hinzufügen</button>
   </details>
   ${options.length?'':'<p>Importiere Sohlen-, Einlauf- oder Rohrdurchlasspunkte, um sie hier zuzuordnen.</p>'}
   <div id="modalError" class="error" role="alert"></div></form>`,
+    `<button type="button" class="secondary remove-connection" data-confirm-remove="${esc(id)}">Verbindung entfernen</button>`+
     cancelButton+'<button type="submit" form="lineEditForm" class="primary">Übernehmen</button>');
 }
 function applyLineEdit(form) {
@@ -694,7 +889,15 @@ function applyLineEdit(form) {
     attributes={number:name,material,diameter};
     const kind=form.get('holdingKind')??before.kind,drainage=form.get('holdingDrainage')??before.drainage;
     if(kind!==undefined&&kind!==null&&kind!=='0'&&kind!=='1') return modalError('Wähle Haltung oder Anschlussleitung.');
-    if(drainage&&!Object.hasOwn(isybauCodes['2024'].EntwaesserungsartType,drainage)) return modalError('Wähle eine gültige Entwässerungsart.');
+    if(drainage&&drainage!=='omit'&&!Object.hasOwn(isybauCodes['2024'].EntwaesserungsartType,drainage)) return modalError('Wähle eine gültige Entwässerungsart.');
+    const enteredOuter=String(form.get('holdingOuterDiameter')??before.outerDiameter??'').trim();
+    const outer=Number(enteredOuter);
+    if(enteredOuter&&(!Number.isInteger(outer)||outer<1||outer>99999))
+      return modalError('Gib den Außendurchmesser als ganze Millimeter zwischen 1 und 99999 ein.');
+    if(enteredOuter) attributes.outerDiameter=outer;
+    const formerName=String(form.get('holdingFormerName')??before.formerName??'').trim();
+    if(formerName.length>30) return modalError('Die frühere Kennung darf höchstens 30 Zeichen enthalten.');
+    if(formerName) attributes.formerName=formerName;
     if(kind) attributes.kind=kind;
     if(drainage) attributes.drainage=drainage;
   }
@@ -728,12 +931,14 @@ function applyLineEdit(form) {
   }
   if(direction===1||direction===-1) edit.direction=direction;
   if(previous.deviationReview) edit.deviationReview=previous.deviationReview;
+  let nextHoldings=project.holdings;
   if(holding&&attributes) {
-    const nextHolding={id:holding.id,start:holding.start,end:holding.end,...attributes};
-    project.holdings=project.holdings.map(h=>h.id===id?nextHolding:h);
+    const nextHolding={id:holding.id,start:holding.start,end:holding.end,lastVertices:holding.lastVertices,...attributes};
+    if(JSON.stringify(holding)!==JSON.stringify(nextHolding))
+      nextHoldings=project.holdings.map(h=>h.id===id?nextHolding:h);
   }
   if(!holding&&(attributes||previous.attributes)) edit.attributes=attributes||previous.attributes;
-  updateLineEdit(id,edit);
+  updateLineEdit(id,edit,'Bearbeitung der Haltung',nextHoldings);
   dlg.close();
   toast('Haltung aktualisiert. Gefälle neu geprüft.');
 }
@@ -776,14 +981,26 @@ function settings() {
   const logo=project.logo??localLogo;
   const logoBackground=project.logoBackground??localLogoBackground;
   const maps={auto:'Automatisch passend zur Projektlage',...Object.fromEntries(Object.entries(onlineMaps).map(([id,map])=>[id,map.name])),custom:'Eigene Kachelquelle'};
-  dialog('Einstellungen',`<form id="settingsForm"><label class="form-field">Suchabstand Text zu Linie (m)${input('range',project.range)}</label>
+  const materialCodes=pipeLegendCodes();
+  const materialOptions=Object.entries(isybauCodes['2024'].MaterialType);
+  const legend=materialCodes.map(code=>`<label class="form-field">${esc(code)}<select name="pipeMaterial:${esc(code)}">
+    <option value="">Offen lassen</option>
+    ${materialOptions.map(([value,name])=>`<option value="${esc(value)}" ${project.pipeMaterials?.[code]===value?'selected':''}>${esc(value)} · ${esc(name)}</option>`).join('')}
+    </select></label>`).join('');
+  dialog('Einstellungen',`<form id="settingsForm"><label class="form-field">Suchabstand für Beschriftungen wie „BE 300“ (m)${input('range',project.range)}</label>
   <p style="margin-top:8px">Abstand vom Einfügepunkt des DXF-Texts zur Linienachse.</p>
+  <label class="form-field">Suchabstand für DN-Beschriftungen (m)${input('dnRange',project.dnRange??defaultDnRange)}</label>
+  <details><summary>DXF-Materiallegende</summary>
+    <p>Die gewählten Materialcodes gelten für eindeutige Rohrangaben im aktuellen Projekt.</p>
+    ${legend?`<div class="fields-grid">${legend}</div>`:'<p>Nach dem DXF-Import erscheinen hier die gefundenen Kürzel.</p>'}
+  </details>
   <label class="form-field">Suchabstand Linienende zu Sohlenpunkt (m)${input('soleRange',project.soleRange??defaultSoleRange)}</label>
   <p style="margin-top:8px">Die Gefälleprüfung verwendet die gemessenen Höhen der zugeordneten Punkte.</p>
   <label class="form-field">Logo in der Kopfzeile<input type="file" name="logoFile" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"></label>
   <p>PNG, JPG oder WebP bis 1 MB. Das Logo kann in der Projektdatei gespeichert werden.</p>
   <label class="form-field">Hintergrund für eigene Logos<select name="logoBackground"><option value="dark" ${logoBackground==='dark'?'selected':''}>Dunkel für helle Logos</option><option value="light" ${logoBackground==='light'?'selected':''}>Hell für dunkle Logos</option></select></label>
   <label class="form-field">Vorhandenes Logo<select name="logoAction"><option value="keep">Beibehalten</option>
+
   ${logo?'<option value="remove">Ausblenden</option>':''}</select></label>
   <label class="form-field">Online-Karte<select id="onlineMapChoice" name="onlineMap">${Object.entries(maps).map(([id,name])=>`<option value="${id}" ${id===mapId?'selected':''}>${esc(name)}</option>`).join('')}</select></label>
   <div id="customMapFields" ${mapId==='custom'?'':'hidden'}>
@@ -792,6 +1009,13 @@ function settings() {
   <p>Die Kacheladresse enthält {z}, {x} und {y}.</p></div>
   <p>Die ausgewählte Karte wird nur mit aktivierter Online-Karte und bestätigtem Projektbezug geladen.</p><div id="modalError" class="error" role="alert"></div></form>`,
     cancelButton+'<button type="submit" form="settingsForm" class="primary">Anwenden</button>',true);
+}
+function pipeLegendCodes() {
+  return [...new Set([...Object.keys(project.pipeMaterials||{}),...analysis.labels.map(label=>label.materialCode).filter(Boolean)])].sort();
+}
+function validPipeMaterials(value) {
+  return !!value&&typeof value==='object'&&!Array.isArray(value)&&Object.entries(value)
+    .every(([key,material])=>/^[\p{L}][\p{L}\d-]{0,19}$/u.test(key)&&Object.hasOwn(isybauCodes['2024'].MaterialType,material));
 }
 async function previewFiles(files) {
   if(!files.length) return;
@@ -901,9 +1125,9 @@ function importNow() {
     }
     catch(e){index=i;renderImport();modalError(e.message);return;}
   }
+  recordEdit('Dateiimport');
   project.datasets.push(...ds);project.plans.push(...plans);
   if(pendingArchives.length) project.archives=[...(project.archives||[]),...pendingArchives.filter(a=>included.some(f=>f.source.archive===a.id))];
-  dirty=true;
   dlg.close();refreshData();
   const s=projectSuggestion();
   if(!project.confirmed&&s.crs) {project.crs=s.crs;project.prefix=s.prefix;render();}
@@ -920,7 +1144,7 @@ function saveFile(name,blob) {
 function exportProject() {
   const name=project.title.replace(/[^\p{L}\p{N} _.-]+/gu,'-').trim()||'Rink-Projekt';
   saveFile(name+'.rink',new Blob([JSON.stringify(project)],{type:'application/json'}));
-  dirty=false;toast('Projektdatei zum Speichern bereitgestellt.');
+  savedRevision=editRevision;dirty=false;toast('Projektdatei zum Speichern bereitgestellt.');
 }
 function openProjectFile(file) {
   return file.text().then(text=>{
@@ -934,6 +1158,7 @@ function openProjectFile(file) {
     const edits=p?.lineEdits;
     const choices=p?.pointChoices;
     const pointEdits=p?.pointEdits;
+    const shaftPairEdits=p?.shaftPairEdits;
     const holdings=p?.holdings;
     const validHoldings=holdings===undefined||(array(holdings)&&holdings.every(h=>h&&
       ['id','number','start','end'].every(key=>typeof h[key]==='string'&&h[key])&&
@@ -945,13 +1170,19 @@ function openProjectFile(file) {
     const validPointEdits=pointEdits===undefined||(pointEdits&&typeof pointEdits==='object'&&!array(pointEdits)&&
       Object.values(pointEdits).every(e=>e&&typeof e.num==='string'&&typeof e.code==='string'&&
         Number.isFinite(e.x)&&Number.isFinite(e.y)&&(e.z===null||Number.isFinite(e.z))));
+    const validShaftPairEdits=shaftPairEdits===undefined||(shaftPairEdits&&typeof shaftPairEdits==='object'&&!array(shaftPairEdits)&&
+      Object.values(shaftPairEdits).every(e=>e&&typeof e==='object'&&!array(e)&&
+        (e.omit===undefined||e.omit===true)&&
+        ((e.deck===undefined&&e.sole===undefined)||(typeof e.deck==='string'&&e.deck&&typeof e.sole==='string'&&e.sole))));
     const validEdits=edits===undefined||(edits&&typeof edits==='object'&&!array(edits)&&Object.values(edits).every(edit=>
       edit&&typeof edit==='object'&&!array(edit)&&
       (edit.start===undefined||typeof edit.start==='string')&&(edit.end===undefined||typeof edit.end==='string')&&
       (edit.deviationReview===undefined||typeof edit.deviationReview==='string')&&
       (edit.direction===undefined||edit.direction===1||edit.direction===-1)));
     if(p?.format!=='rink-isybau'||p.version!==1||typeof p.title!=='string'||!Number.isFinite(p.range)||p.range<0||
-      !validPointEdits||!validHoldings||!validChoices||!validEdits||(p.pointCodeNames!==undefined&&!validCodeNames(p.pointCodeNames))||
+      !validPointEdits||!validShaftPairEdits||!validHoldings||!validChoices||!validEdits||(p.pointCodeNames!==undefined&&!validCodeNames(p.pointCodeNames))||
+      (p.pipeMaterials!==undefined&&!validPipeMaterials(p.pipeMaterials))||
+      (p.dnRange!==undefined&&(!Number.isFinite(p.dnRange)||p.dnRange<0))||
       (p.excludedPoints!==undefined&&(!array(p.excludedPoints)||!p.excludedPoints.every(id=>typeof id==='string')))||
       (p.logo!==undefined&&p.logo!==''&&!validLogo(p.logo))||
       (p.logoBackground!==undefined&&!['light','dark'].includes(p.logoBackground))||
@@ -970,6 +1201,9 @@ function openProjectFile(file) {
   }).catch(e=>toast(e.message));
 }
 function startProject(p,demo=false) {
+  editHistory.length=0;
+  redoHistory.length=0;
+  savedRevision=editRevision=0;
   project=p;selected='';pointPick=null;dirty=false;exchangeOptions=null;osmEnabled=false;hiddenCodes.clear();hiddenLayers.clear();
   refreshData();
   const line=demo?analysis.lines.find(l=>l.layer==='Schachtsohle'):null;
@@ -998,6 +1232,12 @@ function projectMenu() {
   <button class="secondary" id="renameProject">${icon('text')} Projektnamen ändern</button>
   </div>`,cancelButton,true);
 }
+function showProjectNameEditor() {
+  dialog('Projektnamen ändern',`<form id="renameForm"><label class="form-field">Projektname
+    <input id="projectTitleInput" name="title" type="text" maxlength="120" value="${esc(project.title)}" required></label></form>`,
+    cancelButton+'<button type="submit" form="renameForm" class="primary">Übernehmen</button>',true);
+  $('projectTitleInput').select();
+}
 function replacement(action) {
   if(!dirty) {action();return;}
   dialog('Aktuelles Projekt wechseln',`<p>Das Projekt wurde seit der letzten Speicherung geändert.</p>`,cancelButton+
@@ -1021,6 +1261,9 @@ globalThis.addEventListener?.('beforeunload',event=>{
   event.returnValue='';
 });
 $('projectMenu').onclick=projectMenu;
+$('editProjectName').onclick=showProjectNameEditor;
+$('undoEdit').onclick=()=>navigateEdits(editHistory,redoHistory,'rückgängig gemacht');
+$('redoEdit').onclick=()=>navigateEdits(redoHistory,editHistory,'wiederholt');
 $('crs').onclick=()=>showCrs();
 $('settings').onclick=settings;
 $('newHolding').onclick=beginHolding;
@@ -1043,30 +1286,53 @@ document.addEventListener('click',e=>{
   if(d.select) selectObject(d.select,true,true);
   if(d.renameCode) showCodeNameEditor(d.renameCode);
   if(d.editPoint) showPointEditor(d.editPoint);
-  if(d.restorePoint&&project.pointEdits) {
-    delete project.pointEdits[d.restorePoint];
-    dirty=true;dlg.close();refreshData();
+  if(d.resetPointEdit&&Object.hasOwn(project.pointEdits||{},d.resetPointEdit)) {
+    recordEdit('Wiederherstellen der Originalwerte');
+    delete project.pointEdits[d.resetPointEdit];
+    dlg.close();refreshData();
   }
   if(b.id==='addHoldingVia') $('holdingVia').insertAdjacentHTML('beforeend',viaField());
   if('removeVia' in d) b.closest('.via-field').remove();
   if(d.confirmRemove) {
     const line=analysis.byId.get(d.confirmRemove);
-    if(line) dialog('Haltung entfernen',`<p>${esc(line.object)} aus dem Projektbestand entfernen?</p>`,cancelButton+
+    if(line) dialog('Verbindung entfernen',`<p>Verbindung ${esc(line.object)} aus dem Projekt entfernen?</p>
+      <p>${line.native?'Die Messpunkte bleiben erhalten.':'Die Messpunkte und die ursprüngliche DXF-Linie bleiben erhalten.'} Du kannst die Verbindung über die Prüfliste wiederherstellen.</p>`,cancelButton+
       `<button class="primary" data-remove-holding="${esc(line.id)}">Entfernen</button>`,true);
   }
   if(d.removeHolding||d.restoreHolding) {
     const id=d.removeHolding||d.restoreHolding, edit={...editForLine(project,id)};
     if(d.removeHolding) edit.removed=true;
     else delete edit.removed;
+    if(pointPick?.lineId===id) pointPick=null;
     if(dlg.open) dlg.close();
-    updateLineEdit(id,edit);
+    updateLineEdit(id,edit,d.removeHolding?'Entfernen der Verbindung':'Wiederherstellen der Verbindung');
   }
-  if(d.pickLine) startPointPick(d.pickLine,Number(d.pickEnd));
+  if(d.pickLine) {
+    if(dlg.open) dlg.close();
+    startPointPick(d.pickLine,Number(d.pickEnd));
+  }
   if(d.assignMapPoint) assignMapPoint(d.assignMapPoint);
   if(d.reviewLine) toggleDeviationReview(d.reviewLine);
   if(d.comparePoint) {
     selectObject(d.comparePoint,true,true);
     showPointComparison(d.comparePoint);
+  }
+  if(d.renumberPoint) showPointRenumber(d.renumberPoint);
+  if(d.checkShaft) showShaftGroup(d.checkShaft);
+  if(d.editShaftRow) showShaftRowEdit(d.editShaftRow,d.shaftGroup);
+  if(d.resetShaftRow) updateShaftRow(d.resetShaftRow,d.shaftGroup,null);
+  if(d.toggleShaftRow) {
+    const row=analysis.shaftRows.get(d.toggleShaftRow);
+    if(row) {
+      const correction={...row.correction};
+      if(row.omitted) delete correction.omit;
+      else correction.omit=true;
+      updateShaftRow(row.id,d.shaftGroup,correction);
+    }
+  }
+  if(d.checkLine) {
+    selectObject(d.checkLine,true,true);
+    showLineEditor(d.checkLine,Number(d.checkEnd));
   }
   if(d.usePoint) setProjectPoint(d.usePoint);
   if(d.resetPoint) setProjectPoint(d.resetPoint,true);
@@ -1077,7 +1343,7 @@ document.addEventListener('click',e=>{
   if(d.reverseLine) {
     const flow=analysis.flowByLine.get(d.reverseLine);
     if(flow?.activeDirection) {
-      updateLineEdit(d.reverseLine,{...editForLine(project,d.reverseLine),direction:-flow.activeDirection});
+      updateLineEdit(d.reverseLine,{...editForLine(project,d.reverseLine),direction:-flow.activeDirection},'Änderung der Fließrichtung');
       toast('Fließrichtung umgekehrt. Gefälle neu geprüft.');
     }
   }
@@ -1085,7 +1351,7 @@ document.addEventListener('click',e=>{
   if(b.id==='submitImport') importNow();
   if(b.id==='newProject') replacement(()=>{dlg.close();startProject(emptyProject());});
   if(b.id==='demoProject') replacement(()=>{dlg.close();loadDemo();});
-  if(b.id==='renameProject') dialog('Projektname',`<form id="renameForm"><label class="form-field">Projektname<input name="title" type="text" maxlength="120" value="${esc(project.title)}" required></label></form>`,cancelButton+'<button type="submit" form="renameForm" class="primary">Speichern</button>',true);
+  if(b.id==='renameProject') showProjectNameEditor();
   if(d.source) {
     const file=importSources().find(f=>f.id===d.source);
     if(file) saveFile(file.name,new Blob([Uint8Array.from(atob(file.originalBytes),c=>c.charCodeAt(0))]));
@@ -1120,12 +1386,23 @@ document.addEventListener('submit',async e=>{
   switch(e.target.id) {
     case 'codeNameForm': applyCodeName(form);break;
     case 'pointEditForm': applyPointEdit(form);break;
+    case 'renumberPointForm': applyPointRenumber(form);break;
+    case 'shaftPairForm': applyShaftRowEdit(form);break;
     case 'lineEditForm': applyLineEdit(form);break;
-    case 'association':
-      project.accepted[selected]=String(form.get('line'));dirty=true;refreshData();toast('Linienzuordnung bestätigt.');break;
+    case 'association': {
+      const line=String(form.get('line'));
+      if(project.accepted[selected]!==line) {
+        recordEdit('Linienzuordnung');
+        project.accepted[selected]=line;
+        refreshData();
+      }
+      toast('Linienzuordnung bestätigt.');break;
+    }
     case 'settingsForm': {
-      const range=number(form.get('range')),soleRange=number(form.get('soleRange'));
-      if(range===null||range<0||soleRange===null||soleRange<0) return modalError('Bitte für beide Suchabstände einen Wert ab 0 m eingeben.');
+      const range=number(form.get('range')),soleRange=number(form.get('soleRange')),dnRange=number(form.get('dnRange'));
+      if([range,soleRange,dnRange].some(v=>v===null||v<0)) return modalError('Bitte für die Suchabstände Werte ab 0 m eingeben.');
+      const pipeMaterials=Object.fromEntries(pipeLegendCodes().map(code=>[code,String(form.get('pipeMaterial:'+code)||'')]).filter(([,material])=>material));
+      if(!validPipeMaterials(pipeMaterials)) return modalError('Bitte gültige Materialcodes in der DXF-Materiallegende wählen.');
       const onlineMap=String(form.get('onlineMap')||project.onlineMap||'topo');
       if(!['auto','custom',...Object.keys(onlineMaps)].includes(onlineMap)) return;
       const template=String(form.get('tiles')||'').trim(),attribution=String(form.get('tileCredit')||'').trim();
@@ -1138,17 +1415,36 @@ document.addEventListener('submit',async e=>{
         try {logo=await readLogo(file);} catch(err) {if(project===targetProject&&dlg.open) modalError(err.message);return;}
         if(project!==targetProject||!dlg.open||$('settingsForm')!==e.target) return;
       }
+      const logoBackground=form.get('logoBackground');
+      const preferencesChanged=(logo!==undefined&&logo!==localLogo)||
+        (['light','dark'].includes(logoBackground)&&logoBackground!==localLogoBackground);
+      const settingsChanged=range!==project.range||soleRange!==(project.soleRange??defaultSoleRange)||dnRange!==(project.dnRange??defaultDnRange)||
+        JSON.stringify(pipeMaterials)!==JSON.stringify(project.pipeMaterials||{})||
+        onlineMap!==(project.onlineMap||'topo')||
+        (onlineMap==='custom'&&(template!==project.customMap?.template||attribution!==project.customMap?.attribution))||
+        (logo!==undefined&&logo!==(project.logo??localLogo))||
+        (['light','dark'].includes(logoBackground)&&logoBackground!==(project.logoBackground??localLogoBackground));
+      if(!settingsChanged&&!preferencesChanged) {dlg.close();return;}
+      recordEdit('Änderung der Projekteinstellungen',preferencesChanged?()=>{
+        const previousLogo=localLogo, previousBackground=localLogoBackground;
+        return ()=>{
+          localLogo=previousLogo;localLogoBackground=previousBackground;
+          try {
+            globalThis.localStorage.setItem(logoStorageKey,localLogo);
+            globalThis.localStorage.setItem(logoBackgroundKey,localLogoBackground);
+          } catch {}
+        };
+      }:undefined);
       if(logo!==undefined) {
         project.logo=localLogo=logo;
         try {globalThis.localStorage.setItem(logoStorageKey,logo);} catch {}
       }
-      const logoBackground=form.get('logoBackground');
       if(['light','dark'].includes(logoBackground)) {
         project.logoBackground=localLogoBackground=logoBackground;
         try {globalThis.localStorage.setItem(logoBackgroundKey,logoBackground);} catch {}
       }
       if(onlineMap==='custom') project.customMap={template,attribution};
-      Object.assign(project,{range,soleRange,onlineMap});dirty=true;dlg.close();refreshData();toast('Einstellungen angewendet.');break;
+      Object.assign(project,{range,soleRange,dnRange,pipeMaterials,onlineMap});dlg.close();refreshData();toast('Einstellungen angewendet.');break;
     }
     case 'crsForm': {
       const crs=String(form.get('crs')),prefix=form.has('prefix');
@@ -1157,7 +1453,8 @@ document.addEventListener('submit',async e=>{
       const problem=utmInputProblem(crs,prefix,projectMapCoordinates());
       if(problem) return modalError(problem);
       const returnTo=form.get('returnTo');
-      Object.assign(project,{crs,prefix,confirmed:true});dirty=true;
+      if(!project.confirmed||project.crs!==crs||project.prefix!==prefix) recordEdit('Änderung des Bezugssystems');
+      Object.assign(project,{crs,prefix,confirmed:true});
       if(returnTo==='preview') {render();showIsybauPreview();}
       else if(returnTo==='options') {render();showIsybauOptions();}
       else if(returnTo==='map') {dlg.close();toggleOsm();}
@@ -1167,7 +1464,11 @@ document.addEventListener('submit',async e=>{
     case 'renameForm': {
       const title=String(form.get('title')).trim();
       if(!title) return;
-      project.title=title;dirty=true;dlg.close();render();break;
+      if(title!==project.title) {
+        recordEdit('Änderung des Projektnamens');
+        project.title=title;
+      }
+      dlg.close();render();break;
     }
   }
 });

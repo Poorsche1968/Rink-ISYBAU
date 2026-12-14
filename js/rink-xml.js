@@ -52,7 +52,9 @@ function readIsybauXml(root) {
     }
   }
   const mappable=rows.filter(r=>number(r.cells[2])!==null&&number(r.cells[3])!==null).length;
-  return {isIsybau:true,version,names,rows,paths,systems:[...systems],skipped,mappable};
+  const hydraulicsCount=xmlChildren(xmlChild(root,'Datenkollektive'))
+    .filter(node=>node.localName==='Hydraulikdatenkollektiv').length;
+  return {isIsybau:true,version,names,rows,paths,systems:[...systems],skipped,mappable,hydraulicsCount};
 }
 
 function xmlFields(node) {
@@ -106,7 +108,7 @@ function prepareXml(data,options={}) {
 function buildXmlDataset(source,view,crs,index) {
   const ds=buildTable(source,view,crs,index);
   if(!view.isIsybau) return ds;
-  ds.isybau={version:view.version,systems:view.systems};
+  ds.isybau={version:view.version,systems:view.systems,hydraulicsCount:view.hydraulicsCount};
   for(const p of ds.points) {
     p.role='ISYBAU-Geometrie';
     [p.xmlObject,p.xmlAttribute]=view.rows[p.line-1].cells.slice(5,7);

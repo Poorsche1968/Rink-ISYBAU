@@ -3,7 +3,7 @@ function exchangeLines(model) {
     const flow=model.flowByLine.get(line.id);
     if(!flow?.projectVertices) return [];
     const ends=model.endpoint.get(line.id);
-    const label=(model.byLine.get(line.id)||[])[0]?.label;
+    const label=linePipeValues(model.byLine.get(line.id));
     const meta=line.holding||line.attributes||{};
     return [{line,flow,points:flow.routePoints||ends.map(m=>m.p),material:meta.material||label?.material||'',
       diameter:meta.diameter??label?.diameter??null,number:line.object||line.layer+(line.handle?' #'+line.handle:''),meta}];

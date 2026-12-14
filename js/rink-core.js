@@ -1,8 +1,10 @@
 const codes = {
   5200: ['Schachtdeckel','#256db0'], 5280: ['Schachtsohle','#7654bb'],
   5281: ['Schachteinlauf','#14a39b'], 5300: ['Eckiger Schacht','#4f83c2'],
-  4020: ['Ablauf','#d2813d'], 4100: ['Rohrdurchlass','#187866']
+  4020: ['Ablauf (50x35)','#d2813d'], 4031: ['Ablauf (50x50)','#a76530'],
+  4100: ['Rohrdurchlass','#187866']
 };
+const isInletCode = code => code === '4020' || code === '4031';
 const systems = {
   25832:'ETRS89 / UTM 32N', 25831:'ETRS89 / UTM 31N', 25833:'ETRS89 / UTM 33N',
   32632:'WGS 84 / UTM 32N', 32631:'WGS 84 / UTM 31N', 32633:'WGS 84 / UTM 33N',
@@ -10,6 +12,8 @@ const systems = {
   31468:'DHDN / Gauß-Krüger 4', 31469:'DHDN / Gauß-Krüger 5'
 };
 const defaultSoleRange=.6, geometryWarningDistance=.2;
+const defaultDnRange=1;
+const isOpenCheck=group=>group!=='Hinweis'&&group!=='Geprüft';
 const emptyProject = () => ({format:'rink-isybau',version:1,title:'Unbenanntes Projekt',crs:'',prefix:false,confirmed:false,range:.2,soleRange:defaultSoleRange,datasets:[],plans:[],accepted:{},lineEdits:{},pointChoices:{},pointEdits:{},pointCodeNames:{},holdings:[]});
 const distance = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
 // A 0.20 m CAD offset can differ by a few micrometres after DXF serialization.
@@ -235,14 +239,35 @@ function projectOnSegment(p,a,b) {
   const t=Math.max(0,Math.min(1,((p[0]-a[0])*x+(p[1]-a[1])*y)/(x*x+y*y||1)));
   return [a[0]+t*x,a[1]+t*y];
 }
-function pipeLabel(e) {
+function pipeLabel(e,materialCodes={}) {
   if(e.type==='ATTRIB'||e.type==='ATTDEF') return null;
   const text=e.text?.replace(/\\U\+([0-9A-F]{4})/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)));
-  const m=text?.match(/\b(BE|B)\s*(\d{2,5})\b\s*([<>\-–→← ]*)/i);
+  if(!text) return null;
+  const dn=text.match(/\bDN\s*(\d{2,5})\b/i);
+  const m=dn||text.match(/\b(BE|B)\s*(\d{2,5})\b\s*([<>\-–→← ]*)/i);
   if(!m) return null;
-  const arrow=m[3].replace(/\s/g,'');
+  const before=dn?text.slice(0,dn.index).trim():'';
+  const after=dn?text.slice(dn.index+dn[0].length).trim():m[3];
+  const combined=!!dn&&(/\+|\b\d+\s*[x×]/i.test(text)||text.match(/\bDN\s*\d+/gi)?.length>1||/^[x×/]\s*\d/i.test(after));
+  const materialToken=dn&&/^[\p{L}][\p{L}\d-]{0,19}$/u.test(before)?before.toUpperCase():'';
+  const knownConcrete=!dn||/^(B|BE|BETON|BETONROHR)$/i.test(materialToken);
+  const materialCode=dn&&!knownConcrete?materialToken:'';
+  const mapped=materialCode&&Object.hasOwn(materialCodes,materialCode)?materialCodes[materialCode]:'';
+  const size=Number(dn?dn[1]:m[2]);
+  const arrow=(dn&&!/^[<>\-–→← ]*$/.test(after)?'':after).replace(/\s/g,'');
   const left=/[<←]/.test(arrow),right=/[>→]/.test(arrow);
-  return {...e,caption:`${m[1]} ${m[2]}`,diameter:Number(m[2]),material:'Beton',direction:left===right?'':left?'links':'rechts'};
+  return {...e,caption:dn?[before,'DN '+size].filter(Boolean).join(' '):`${m[1]} ${m[2]}`,
+    dn:!!dn,combined,materialCode,diameter:combined||size===0?null:size,
+    material:combined?'':knownConcrete?'Beton':mapped,direction:combined||left===right?'':left?'links':'rechts'};
+}
+function linePipeValues(links=[]) {
+  const single=field=>{
+    const values=[...new Set(links.filter(link=>link.aligned).map(link=>link.label[field])
+      .filter(value=>value!==null&&value!==''))];
+    return {value:values.length===1?values[0]:null,conflict:values.length>1};
+  };
+  const material=single('material'), diameter=single('diameter');
+  return {material:material.value||'',diameter:diameter.value,conflict:material.conflict||diameter.conflict};
 }
 function directionAlongLine(label,line) {
   if(!label.direction||!Number.isFinite(label.angle)) return 0;
@@ -267,7 +292,7 @@ function endCandidate(vertex,candidates,range,conflictingNumbers) {
 }
 function soleEndpointIssue(match,code,range) {
   switch(match.status) {
-    case 'missing': return `Kein Messpunkt mit Code ${code} vorhanden.`;
+    case 'missing': return `Kein passender Messpunkt vorhanden (Punktcode ${code}).`;
     case 'far': return `Nächster Messpunkt ${fmt(match.d,3)} m entfernt (Suchabstand ${fmt(range)} m).`;
     case 'ambiguous': return `Zwei ähnlich nahe Messpunkte (${fmt(match.d,3)} m und ${fmt(match.other.d,3)} m).`;
     case 'conflict': return `Widersprüchliche Messwerte für ${match.p.num}.`;
@@ -300,15 +325,32 @@ function analyse(project) {
     ...project.datasets.flatMap(ds=>(ds.xmlGeometry||[]).map(e=>({...e,source:ds.name})))
   ];
   const lines=entities.filter(e=>['LINE','LWPOLYLINE','POLYLINE'].includes(e.type)&&e.vertices.length>1&&!e.closed&&!e.blockPart&&/^(rohrdurchlass|schachtsohle)$/i.test(e.layer));
-  const labels=entities.map(pipeLabel).filter(Boolean);
+  const labels=entities.map(e=>pipeLabel(e,project.pipeMaterials)).filter(Boolean);
   const byId=new Map([...points,...entities].map(p=>[p.id,p]));
   const checks=[], alerts=new Set(), pairs=new Map(), associate=new Map(), duplicates=new Map(), chosenPoints=new Map();
-  function warn(id,title,info,group='Konflikt',pointComparison=false) {
-    checks.push({id,title,info,group,pointComparison}); if(id&&group!=='Hinweis') alerts.add(id);
+  function warn(id,title,info,group='Konflikt',pointComparison=false,action) {
+    checks.push({id,title,info,group,pointComparison,action});
+    if(id&&isOpenCheck(group)) alerts.add(id);
   }
   const byNumber=new Map();
   const excluded=new Set(project.excludedPoints||[]);
-  for(const p of points) if(p.num) {
+  const csvPairPoints=new Set();
+  for(const dataset of project.datasets) {
+    if(!/\.csv$/i.test(dataset.name)) continue;
+    for(const row of dataset.rows) if(row.main&&row.sole) {
+      csvPairPoints.add(row.main);
+      csvPairPoints.add(row.sole);
+    }
+  }
+  const originalMeasurement=p=>p.role==='Messpunkt'&&/\.(asc|xml)$/i.test(p.source);
+  const sameSurveyValues=(a,b)=>['x','y','z','code'].every(key=>a[key]===b[key]);
+  const working=new Map(points.map(p=>{
+    const edit=project.pointEdits&&Object.hasOwn(project.pointEdits,p.id)?project.pointEdits[p.id]:null;
+    const copy=edit?{...p,num:edit.num,code:edit.code,x:edit.x,y:edit.y,z:edit.z,
+      isybauKind:edit.isybauKind,isybauAttr:edit.isybauAttr,originalPoint:p}:p;
+    return [p.id,copy];
+  }));
+  for(const p of working.values()) if(p.num) {
     if(!byNumber.has(p.num)) byNumber.set(p.num,[]);
     byNumber.get(p.num).push(p);
   }
@@ -320,36 +362,40 @@ function analyse(project) {
     const fieldsChanged=['x','y','z','code'].filter(key=>items.some(p=>p[key]!==first[key]));
     const conflict=fieldsChanged.some(key=>available.some(p=>p[key]!==first[key]));
     const choice=project.pointChoices&&Object.hasOwn(project.pointChoices,num)?project.pointChoices[num]:null;
-    const chosen=available.find(p=>p.id===choice)||(available.length===1?first:null);
+    const manual=available.find(p=>p.id===choice);
+    const measured=available.filter(originalMeasurement);
+    const original=measured[0];
+    // CSV supplies the relationship. Only select a survey record if the measurements agree.
+    const automatic=!manual&&original&&available.some(p=>csvPairPoints.has(p.id))&&
+      ['5200','5280'].includes(original.code)&&Number.isFinite(original.z)&&
+      available.every(p=>p.code===original.code&&
+        (csvPairPoints.has(p.id)||(originalMeasurement(p)&&sameSurveyValues(p,original))));
+    const chosen=manual||(available.length===1?first:automatic?original:null);
     if(chosen) chosenPoints.set(num,chosen);
     const summary=conflict?`Abweichend: ${fieldsChanged.map(key=>fields[key]).join(', ')}`:'Identische Punktwerte';
     const sources=[...new Set(items.map(p=>p.source))].join(', ');
-    const title=chosen?`Projektpunkt gewählt · ${num}`:conflict?`Widerspruch · ${num}`:`Doppelte Punktnummer · ${num}`;
+    const title=automatic?`Originalmesswert übernommen · ${num}`:chosen?`Projektpunkt gewählt · ${num}`:
+      conflict?`Widerspruch · ${num}`:`Doppelte Punktnummer · ${num}`;
     const info=chosen?`${chosen.source} · ${/\.xml$/i.test(chosen.source)?'Datensatz':'Zeile'} ${chosen.line} · ${items.length} Originaleinträge`:
       `${summary} · ${items.length} Originaleinträge · ${sources}`;
     const omitted=items.length-available.length;
     warn(chosen?.id||first.id,omitted&&!conflict?`Dubletten entfernt · ${num}`:title,
-      info+(omitted?` · ${omitted} aus Nutzung entfernt`:''),conflict&&!chosen?'Konflikt':'Hinweis',true);
-    const comparison={items,available,summary,fieldsChanged,chosen,conflict};
+      info+(automatic&&conflict?` · ${summary}`:'')+(omitted?` · ${omitted} aus Nutzung entfernt`:''),
+      conflict&&!chosen?'Konflikt':'Hinweis',true);
+    const comparison={items,available,summary,fieldsChanged,chosen,conflict,automatic,manual:!!manual};
     for(const p of items) {
       duplicates.set(p.id,comparison);
       if(conflict&&!chosen&&!excluded.has(p.id)) alerts.add(p.id);
     }
   }
-  const originals=new Map(points.map(p=>[p.id,p]));
-  const working=new Map(points.map(p=>{
-    const edit=project.pointEdits&&Object.hasOwn(project.pointEdits,p.id)?project.pointEdits[p.id]:null;
-    const copy=edit?{...p,num:edit.num,code:edit.code,x:edit.x,y:edit.y,z:edit.z,originalPoint:p}:p;
-    return [p.id,copy];
-  }));
   const projectPoint=p=>{
     if(!p) return p;
-    const raw=originals.get(p.id)||p;
-    if(excluded.has(raw.id)&&byNumber.get(raw.num)?.length>1) {
-      const replacement=chosenPoints.get(raw.num)||byNumber.get(raw.num).find(q=>!excluded.has(q.id));
+    const current=working.get(p.id)||p;
+    if(excluded.has(current.id)) {
+      const replacement=chosenPoints.get(current.num)||byNumber.get(current.num)?.find(q=>!excluded.has(q.id));
       if(replacement) return working.get(replacement.id);
     }
-    return working.get(chosenPoints.get(raw.num)?.id||raw.id)||p;
+    return working.get(chosenPoints.get(current.num)?.id||current.id)||p;
   };
   const activePoints=points.filter(p=>projectPoint(p).id===p.id).map(projectPoint);
   for(const [id,p] of working) byId.set(id,p);
@@ -384,10 +430,11 @@ function analyse(project) {
     line.removed=true;
     warn(line.id,`Haltung entfernt · ${line.object}`,'Kann in den Eigenschaften wiederhergestellt werden.','Hinweis');
   }
+  const shaftRows=new Map();
   for(const ds of project.datasets) {
     for(const p of ds.problems) warn(p.point,p.message,`${ds.name} · Zeile ${p.line}`);
     for(const row of ds.rows) {
-      const lid=originals.get(row.main),sole=originals.get(row.sole);
+      const lid=working.get(row.main),sole=working.get(row.sole);
       if(!lid || !sole) continue;
       const prefer=(p)=>{
         if(chosenPoints.has(p.num)) return projectPoint(p);
@@ -396,35 +443,87 @@ function analyse(project) {
         if(!first || candidates.some(q=>q.x!==first.x||q.y!==first.y||q.z!==first.z)) return projectPoint(p);
         return projectPoint(first);
       };
-      const a=prefer(lid),b=prefer(sole);
-      const pair={a,b,dxy:distance(pointXY(a),pointXY(b)),reported:row.distance};
-      const related=new Set([lid,sole,a,b]);
-      for(const p of [a,b]) {
-        const number=originals.get(p.id)?.num;
-        if(chosenPoints.has(number)) for(const original of byNumber.get(number)) related.add(original);
-      }
-      for(const p of related) {
-        const previous=pairs.get(p.id);
-        if(previous && (previous.a.num!==a.num||previous.b.num!==b.num)) {
-          warn(p.id,'Widersprüchliche Deckel-Sohlen-Verknüpfung',p.num);
-        } else pairs.set(p.id,pair);
-      }
+      const correction=Object.hasOwn(project.shaftPairEdits||{},row.main)?project.shaftPairEdits[row.main]:null;
+      const a=correction?.deck?projectPoint(working.get(correction.deck)):prefer(lid);
+      const b=correction?.sole?projectPoint(working.get(correction.sole)):prefer(sole);
+      shaftRows.set(row.main,{id:row.main,source:ds.name,line:row.line,lid,sole,a,b,correction,
+        omitted:!!correction?.omit,valid:a?.code==='5200'&&b?.code==='5280'&&!!a.num&&!!b.num&&a.num!==b.num,
+        reported:row.distance});
     }
   }
-  const byLine=new Map(), unclearArrows=new Set();
+  const shaftGroups=new Map(), rowsByPoint=new Map(), activePartners=new Map();
+  const shaftKey=p=>p?.num||p?.id;
+  for(const row of shaftRows.values()) {
+    for(const key of new Set([row.lid,row.sole,row.a,row.b].map(shaftKey).filter(Boolean))) {
+      if(!rowsByPoint.has(key)) rowsByPoint.set(key,[]);
+      rowsByPoint.get(key).push(row);
+    }
+    if(row.omitted||!row.valid) continue;
+    for(const [p,q] of [[row.a,row.b],[row.b,row.a]]) {
+      const key=shaftKey(p);
+      if(!activePartners.has(key)) activePartners.set(key,new Set());
+      activePartners.get(key).add(shaftKey(q));
+    }
+  }
+  const seenRows=new Set(), visitedPoints=new Set();
+  for(const first of shaftRows.values()) {
+    if(seenRows.has(first.id)) continue;
+    const rows=[first];
+    seenRows.add(first.id);
+    for(const row of rows) {
+      for(const key of [row.lid,row.sole,row.a,row.b].map(shaftKey).filter(Boolean)) {
+        if(visitedPoints.has(key)) continue;
+        visitedPoints.add(key);
+        for(const other of rowsByPoint.get(key)) if(!seenRows.has(other.id)) {
+          rows.push(other);
+          seenRows.add(other.id);
+        }
+      }
+    }
+    const conflict=rows.find(row=>!row.omitted&&(!row.valid||
+      [row.a,row.b].some(p=>activePartners.get(shaftKey(p))?.size>1)));
+    if(conflict||rows.some(row=>row.correction)) {
+      const points=conflict?[conflict.a,conflict.b].filter(Boolean):[first.a||first.lid];
+      const marker=points.find(p=>activePartners.get(shaftKey(p))?.size>1)||points[0]||first.lid;
+      shaftGroups.set(first.id,rows);
+      warn(marker.id,`Deckel-Sohlen-Zuordnung · ${marker.num||'Punkt ohne Nummer'}`,
+        conflict?`${rows.length} CSV-Zuordnung(en) vergleichen und korrigieren.`:'Korrektur gespeichert. CSV-Zeilen bleiben erhalten.',
+        conflict?'Konflikt':'Geprüft',false,{type:'shaft-pairs',id:first.id});
+    }
+    for(const row of rows) {
+      const {lid,sole,a,b,omitted,valid}=row;
+      if(omitted||!valid||[a,b].some(p=>activePartners.get(shaftKey(p))?.size>1)) continue;
+      const pair={a,b,dxy:distance(pointXY(a),pointXY(b)),reported:row.reported};
+      const related=new Set(row.correction?[a,b]:[lid,sole,a,b]);
+      for(const p of [a,b]) {
+        const number=p.num;
+        if(chosenPoints.has(number)) for(const original of byNumber.get(number)) related.add(original);
+      }
+      for(const p of related) pairs.set(p.id,pair);
+    }
+  }
+  const byLine=new Map(), unclearArrows=new Set(), pendingMaterials=new Map();
   for(const label of labels) {
+    const labelRange=label.dn?project.dnRange??defaultDnRange:project.range;
+    if(label.combined) warn(label.id,`Mehrere Rohrangaben · ${label.text}`,
+      'Material und Nennweite für die zugehörige Haltung im Editor festlegen.','Beschriftung');
+    else if(label.materialCode&&!label.material) {
+      const current=pendingMaterials.get(label.materialCode);
+      if(current) current.count++;
+      else pendingMaterials.set(label.materialCode,{id:label.id,count:1});
+    }
     const candidates=lines.filter(l=>!l.native&&l.plan===label.plan).map(line=>({line,
       d:Math.min(...line.vertices.slice(1).map((b,i)=>segmentDistance(label.vertices[0],line.vertices[i],b)))}))
-      .filter(c=>c.d<=project.range+(project.range>0?dxfDistanceTolerance:0)).sort((a,b)=>a.d-b.d);
+      .filter(c=>c.d<=labelRange+(labelRange>0?dxfDistanceTolerance:0)).sort((a,b)=>a.d-b.d);
     if(!candidates.length) {
-      warn(label.id,`Text ohne Linie · ${label.text}`,`Kein Treffer im Suchabstand von ${fmt(project.range)} m.`,'Beschriftung');
+      warn(label.id,`Text ohne Linie · ${label.text}`,`Kein Treffer im Suchabstand von ${fmt(labelRange)} m.`,'Beschriftung');
       continue;
     }
     const accepted=candidates.find(c=>c.line.id===project.accepted[label.id]);
     const choice=accepted||candidates[0];
     const aligned=!!accepted||candidates.length===1;
     const direction=aligned?directionAlongLine(label,choice.line):0;
-    const link={label,candidates,choice,accepted:!!accepted,aligned,direction};
+    const link={label,candidates,choice,accepted:!!accepted,aligned,direction,range:labelRange};
     associate.set(label.id,link);
     if(!byLine.has(choice.line.id)) byLine.set(choice.line.id,[]);
     byLine.get(choice.line.id).push(link);
@@ -441,10 +540,10 @@ function analyse(project) {
   const endpoint=new Map(), flowByLine=new Map(), linesByPoint=new Map();
   const soleRange=project.soleRange??defaultSoleRange;
   const byCode=new Map(['5280','4100'].map(code=>{
-    const sameCode=activePoints.filter(p=>p.code===code&&isSolePoint(p));
-    const surveyNumbers=new Set(sameCode.filter(p=>p.role==='Messpunkt'&&p.num).map(p=>p.num));
+    const pointsForCode=activePoints.filter(p=>p.code===code&&isSolePoint(p));
+    const surveyNumbers=new Set(pointsForCode.filter(p=>p.role==='Messpunkt'&&p.num).map(p=>p.num));
     const distinct=new Map();
-    for(const p of sameCode) {
+    for(const p of pointsForCode) {
       if(p.role!=='Messpunkt'&&surveyNumbers.has(p.num)) continue;
       const key=JSON.stringify([p.num,p.x,p.y,p.z]);
       if(!distinct.has(key)) distinct.set(key,p);
@@ -457,6 +556,7 @@ function analyse(project) {
     return [code,{candidates:[...distinct.values()],conflicts}];
   }));
   for(const line of lines) {
+    // Keep inlet points available for explicit assignments, outside the mainline search.
     const code=line.layer.toLowerCase()==='schachtsohle'?'5280':'4100';
     const {candidates,conflicts}=byCode.get(code);
     const edit=editForLine(project,line.id);
@@ -500,22 +600,28 @@ function analyse(project) {
     const ref=line.native||line.attributes?.number?line.object:`${line.layer}${line.handle?' #'+line.handle:''}`;
     if(conflict) warn(line.id,`Prüfen · ${ref}`,
       `${manualDirection?'Gewählte Fließrichtung':'DXF-Pfeil'} zeigt bergauf. Gefälle: ${fmt(measured.slope,2)} ‰ in Gegenrichtung.`,'Gefälle');
-    if((line.native||candidates.length||ids.some(Boolean))&&ends.some(m=>m.status!=='linked')) {
+    if(ends.some(m=>m.status!=='linked')) {
       const message=ends.flatMap((m,i)=>{
         const reason=soleEndpointIssue(m,code,soleRange);
         return reason?[`${i===0?'Anfang':'Ende'} · ${reason}`]:[];
       }).join(' ');
-      warn(line.id,`Sohlenzuordnung offen · ${ref}`,message,'Geometrie');
+      warn(line.id,`Sohlenzuordnung offen · ${ref}`,message,'Geometrie',false,
+        {type:'line-ends',end:ends.findIndex(m=>m.status!=='linked')});
     }
     else if(linked) {
-      if(measured.reason) warn(line.id,`Gefälle offen · ${ref}`,measured.reason+'.','Geometrie');
+      if(measured.reason) warn(line.id,`Gefälle offen · ${ref}`,measured.reason+'.','Geometrie',false,{type:'line-ends',end:0});
       if(!line.native&&line.vertices.length>2&&!via.length)
         warn(line.id,`DXF-Linienzug · ${ref}`,'Für eine 3D-Länge entlang der Knicke gemessene Zwischenpunkte zuordnen.','Geometrie');
       if(deviation)
-        warn(line.id,`DXF-Abweichung${deviation.reviewed?' geprüft':''} · ${ref}`,deviation.info,deviation.reviewed?'Hinweis':'Geometrie');
+        warn(line.id,`DXF-Abweichung · ${ref}`,deviation.info,deviation.reviewed?'Geprüft':'Geometrie');
     }
   }
-  for(const [id,links] of byLine) if(links.length>1)
-    warn(id,'Mehrere Texte an einer Linie',links.map(l=>l.label.text).join(' · '),'Beschriftung');
-  return {points,activePoints,entities,lines,labels,checks,alerts,byId,associate,byLine,endpoint,pairs,flowByLine,linesByPoint,duplicates,projectPoint};
+  for(const [code,{id,count}] of pendingMaterials)
+    warn(id,`Materialkürzel offen · ${code}`,`${count} Beschriftung(en). Unter Einstellungen in der DXF-Materiallegende zuordnen.`,'Beschriftung');
+  for(const [id,links] of byLine) if(links.length>1) {
+    const {conflict}=linePipeValues(links);
+    warn(id,conflict?'Widersprüchliche Rohrangaben':'Mehrere Texte an einer Linie',
+      links.map(l=>l.label.text).join(' · '),'Beschriftung');
+  }
+  return {points,activePoints,entities,lines,labels,checks,alerts,byId,associate,byLine,endpoint,pairs,shaftRows,shaftGroups,flowByLine,linesByPoint,duplicates,projectPoint};
 }
