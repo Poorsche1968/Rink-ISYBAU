@@ -20,6 +20,13 @@ function dxfOverlay(model,nextHandle,modern,owner) {
     [8,layer],...(modern?[[100,className]]:[]),...rest];
   const vertex=(p,i=0)=>[[10+i,dxfNumber(p.x)],[20+i,dxfNumber(p.y)],[30+i,dxfNumber(p.z)]];
   const all=model.activePoints.filter(p=>p.role!=='ISYBAU-Geometrie').flatMap(p=>entity('POINT','RINK_PUNKTE','AcDbPoint',vertex(p)));
+  for(const text of model.entities||[]) if(text.projectText) {
+    const [x,y]=text.vertices[0], position={x,y,z:0};
+    all.push(...entity('TEXT','RINK_TEXTE','AcDbText',[
+      ...vertex(position),[40,.24],[1,dxfText(text.text)],[72,1],...vertex(position,1),
+      ...(modern?[[100,'AcDbText']]:[]),[73,2]
+    ]));
+  }
   for(const item of exchangeLines(model)) {
     let points=item.points;
     if(item.flow.activeDirection<0) points=[...points].reverse();
@@ -65,7 +72,7 @@ function buildProjectDxf(model,plan) {
   for(let i=0;i+1<textLines.length;i+=2) pairs.push({k:Number(textLines[i][0].trim()),
     v:textLines[i+1][0].trim(),pos:textLines[i].index,valuePos:textLines[i+1].index,
     valueEnd:textLines[i+1].index+textLines[i+1][0].length});
-  const sections=new Map(),tableLayers=new Set();
+  const sections=new Map(),tableLayers=new Set(),removedLines=[];
   let section='',layerTable=false,layerInsert,layerCount,layerOwner,modelOwner,seed,version='AC1009',count=0;
   for(const [i,pair] of pairs.entries()) {
     const next=pairs[i+1];
@@ -75,6 +82,15 @@ function buildProjectDxf(model,plan) {
     if(pair.k!==0) continue;
     if(pair.v==='SECTION'&&next?.k===2) section=next.v;
     if(pair.v==='ENDSEC') {sections.set(section,pair.pos);section='';}
+    if(section==='ENTITIES'&&pair.v==='LINE') {
+      let end=i+1, layer;
+      while(end<pairs.length&&pairs[end].k!==0) {
+        if(layer===undefined&&pairs[end].k===8) layer=pairs[end].v;
+        end++;
+      }
+      if(pairs[end]&&isLooseRoundManholeLine(pair.v,layer))
+        removedLines.push({pos:pair.pos,end:pairs[end].pos,text:''});
+    }
     if(section==='TABLES'&&pair.v==='TABLE') {
       layerTable=next?.k===2&&next.v==='LAYER';
       if(layerTable) layerCount=pairs.slice(i+2).find(p=>p.k===0||p.k===70);
@@ -100,7 +116,7 @@ function buildProjectDxf(model,plan) {
   const modern=Number(version.slice(2))>=1012;
   const layers=layerRecords(nextHandle,modern,tableLayers,layerOwner);
   const overlay=dxfOverlay(model,nextHandle,modern,modelOwner);
-  const edits=[{pos:sections.get('ENTITIES'),text:dxfPairs(overlay,newline)}];
+  const edits=[...removedLines,{pos:sections.get('ENTITIES'),text:dxfPairs(overlay,newline)}];
   if(layerInsert!==undefined) {
     edits.push({pos:layerInsert,text:dxfPairs(layers,newline)});
     if(layerCount?.k===70) edits.push({pos:layerCount.valuePos,end:layerCount.valueEnd,text:(count+dxfLayers.length)+newline});

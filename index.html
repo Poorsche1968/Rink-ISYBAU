@@ -37,7 +37,7 @@
     <div class="aside-foot"><span class="offline-dot"></span><div><strong>Lokaler Arbeitsbereich</strong><small>Verarbeitung auf diesem Gerät</small></div></div>
   </aside>
   <section class="center-pane" aria-label="Plan und Prüfungen">
-    <div class="map-bar"><div class="map-title"><i data-icon="map"></i><strong>Lageplan</strong><span>2D</span></div><div class="map-actions"><button id="newHolding" class="mini new-holding" aria-pressed="false" title="Haltung über zwei Sohlenpunkte anlegen"><i data-icon="plus"></i> Neue Haltung</button><button id="textToggle" class="mini active" title="DXF-Beschriftungen ein- oder ausblenden" aria-pressed="true"><i data-icon="text"></i> Beschriftungen</button><button id="fit" class="mini" title="Gesamtausdehnung anzeigen"><i data-icon="fit"></i> Einpassen</button></div></div>
+    <div class="map-bar"><div class="map-title"><i data-icon="map"></i><strong>Lageplan</strong><span>2D</span></div><div class="map-actions"><button id="newHolding" class="mini new-holding" aria-pressed="false" title="Haltung über zwei Sohlenpunkte anlegen"><i data-icon="plus"></i> Neue Haltung</button><button id="newText" class="mini" title="Neuen Text im Lageplan platzieren"><i data-icon="plus"></i> Text hinzufügen</button><button id="textToggle" class="mini active" title="Beschriftungen ein- oder ausblenden" aria-pressed="true"><i data-icon="text"></i> Beschriftungen</button><button id="fit" class="mini" title="Gesamtausdehnung anzeigen"><i data-icon="fit"></i> Einpassen</button></div></div>
     <div class="map-frame">
       <canvas id="canvas" tabindex="0" aria-label="Lageplan. Pfeiltasten verschieben den Ausschnitt, Plus und Minus ändern den Maßstab."></canvas>
       <div class="map-chip"><span></span><b>Originalkoordinaten</b><small>Planansicht</small></div>
@@ -79,11 +79,13 @@
 <input type="file" id="files" accept=".asc,.ascii,.txt,.csv,.dxf,.xml,.zip" multiple hidden>
 <input type="file" id="projectFile" accept=".rink,.json,application/json" hidden>
 <dialog id="dialog" aria-labelledby="modalTitle"></dialog>
+<div id="planContextMenu" class="plan-context-menu" role="group" hidden></div>
 <div id="toast" role="status" hidden></div>
 <!-- Bibliothekslizenzen stehen in LIZENZEN.txt. -->
 <script src="vendor/proj4.js"></script>
 <script src="vendor/fflate.js"></script>
 <script src="data/isybau-codes.js"></script>
+<script src="data/brand-logo.js"></script>
 <script src="js/geoatelier.js"></script>
 <script src="js/rink-core.js"></script>
 <script src="js/rink-xml.js"></script>

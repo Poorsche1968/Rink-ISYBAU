@@ -14,13 +14,17 @@ const systems = {
 const defaultSoleRange=.6, geometryWarningDistance=.2;
 const defaultDnRange=1;
 const isOpenCheck=group=>group!=='Hinweis'&&group!=='Geprüft';
+const isZeroPointNumber=value=>String(value??'').trim()==='0';
+const isDrawingText=e=>!!e&&!!(e.plan||e.projectText)&&!!e.text&&!e.blockPart&&['TEXT','MTEXT'].includes(e.type);
+const isLooseRoundManholeLine=(type,layer)=>type==='LINE'&&String(layer||'').trim().toLowerCase()==='schacht_rund';
 const emptyProject = () => ({format:'rink-isybau',version:1,title:'Unbenanntes Projekt',crs:'',prefix:false,confirmed:false,range:.2,soleRange:defaultSoleRange,datasets:[],plans:[],accepted:{},lineEdits:{},pointChoices:{},pointEdits:{},pointCodeNames:{},holdings:[]});
 const distance = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
 // A 0.20 m CAD offset can differ by a few micrometres after DXF serialization.
 const dxfDistanceTolerance = 0.00001;
 const pointXY = p => [p.x,p.y];
-const isSolePoint = p => !!p && p.role!=='ISYBAU-Geometrie' && ['5280','5281','4100'].includes(p.code) && pointXY(p).every(Number.isFinite);
-const samePoint = (a,b) => a&&b&&(a.id===b.id||(a.num&&a.num===b.num));
+const isSolePoint = p => !!p && p.role!=='ISYBAU-Geometrie' && !isZeroPointNumber(p.num) &&
+  ['5280','5281','4100'].includes(p.code) && pointXY(p).every(Number.isFinite);
+const samePoint = (a,b) => a&&b&&(a.id===b.id||(a.num&&!isZeroPointNumber(a.num)&&a.num===b.num));
 const distinctEnds = (a,b) => a&&b&&!samePoint(a,b)&&distance(pointXY(a),pointXY(b))>0;
 const editForLine = (project,id) => project.lineEdits&&Object.hasOwn(project.lineEdits,id)?project.lineEdits[id]:{};
 const center = (a,b) => [(a[0]+b[0])/2,(a[1]+b[1])/2];
@@ -59,6 +63,42 @@ function buildTable(source, view, crs, index) {
   }
   return ds;
 }
+function numberImportedZeroPoints(datasets,usedNumbers,prefix,start) {
+  const normal=value=>String(value??'').trim().normalize('NFC').toLowerCase();
+  const used=new Set([...usedNumbers,...datasets.flatMap(ds=>ds.points.map(p=>p.num))].filter(Boolean).map(normal));
+  const points=datasets.filter(ds=>!ds.isybau).flatMap(ds=>ds.points.filter(p=>isZeroPointNumber(p.num)).map(p=>({p,ds})));
+  if(!points.length) return {};
+  if(!/^[\p{L}\p{N}_-]{1,24}$/u.test(prefix)||!Number.isSafeInteger(start)||start<1)
+    throw new Error('Punktnummer 0: Bitte ein Präfix (1–24 Zeichen) und eine positive ganze Startnummer eingeben.');
+  const key=p=>JSON.stringify([p.code,p.x,p.y,p.z]);
+  const sourceByValue=new Map();
+  for(const {p,ds} of points) if(p.role==='Messpunkt'&&/\.(asc|ascii|xml)$/i.test(ds.name)&&Number.isFinite(p.z)) {
+    const measurement=key(p);
+    if(!sourceByValue.has(measurement)) sourceByValue.set(measurement,[]);
+    sourceByValue.get(measurement).push(p.id);
+  }
+  const pairedCsvIds=new Set(datasets.filter(ds=>/\.csv$/i.test(ds.name))
+    .flatMap(ds=>ds.rows.filter(row=>row.main&&row.sole).flatMap(row=>[row.main,row.sole])));
+  const assigned=new Map();
+  const edits=Object.create(null);
+  let next=start;
+  for(const {p} of points) {
+    const matches=pairedCsvIds.has(p.id)?sourceByValue.get(key(p)):null;
+    const identity=matches?.length===1?matches[0]:p.id;
+    if(!assigned.has(identity)) {
+      let candidate;
+      do {
+        if(!Number.isSafeInteger(next)) throw new Error('Der Vorrat an Punktnummern für dieses Schema ist erschöpft.');
+        candidate=prefix+String(next++).padStart(4,'0');
+        if(Array.from(candidate).length>30) throw new Error('Die erzeugte Punktnummer ist länger als 30 Zeichen. Wähle ein kürzeres Präfix oder eine kleinere Startnummer.');
+      } while(used.has(normal(candidate)));
+      assigned.set(identity,candidate);
+      used.add(normal(candidate));
+    }
+    edits[p.id]={num:assigned.get(identity),code:p.code,x:p.x,y:p.y,z:p.z};
+  }
+  return edits;
+}
 function parseDxf(source, id=uid()) {
   const {text,encoding}=decode(source.bytes);
   if(/^AutoCAD Binary DXF/i.test(text)) throw new Error('Bitte die Zeichnung als textbasierte DXF speichern.');
@@ -71,7 +111,7 @@ function parseDxf(source, id=uid()) {
   }
   const blocks=new Map(), layers=new Set(), model=[], unsupported=new Map();
   const attributesRead={definitions:0,values:0};
-  let section='', block=null, seenEntities=false, active=null, insert=null;
+  let section='', block=null, seenEntities=false, active=null, insert=null, roundManholeLines=0;
   for(let i=0;i<tags.length;) {
     const [code,type]=tags[i++];
     if(code!==0) continue;
@@ -128,6 +168,7 @@ function parseDxf(source, id=uid()) {
     if(type==='SEQEND') {active=null;continue;}
     active=null;
     const o={type,layer:get(8,'0'),handle:get(5),vertices:[],z:n(30,NaN)};
+    if(section==='ENTITIES'&&isLooseRoundManholeLine(type,o.layer)) roundManholeLines++;
     if(type==='LINE') o.vertices=[xy(),xy(11)];
     else if(type==='POLYLINE') active=o;
     else if(type==='LWPOLYLINE') {
@@ -213,8 +254,14 @@ function parseDxf(source, id=uid()) {
   }
   for(const o of model) draw(o,p=>p,null,[]);
   if(!entities.length) throw new Error('Keine darstellbaren DXF-Objekte gefunden.');
-  return {id,name:source.name,encoding,originalBytes:toBase64(source.bytes),layers:[...layers].filter(Boolean).sort(),
-    blocks:blocks.size,entities,attributesRead,unsupported:[...unsupported],blockIssues:[...blockIssues]};
+  return cleanDxfPlan({id,name:source.name,encoding,originalBytes:toBase64(source.bytes),layers:[...layers].filter(Boolean).sort(),
+    blocks:blocks.size,entities,attributesRead,unsupported:[...unsupported],blockIssues:[...blockIssues]},roundManholeLines);
+}
+function cleanDxfPlan(plan,rawCount=0) {
+  // Keep the imported IDs stable for project edits and references.
+  const entities=plan.entities.filter(e=>e.blockPart||!isLooseRoundManholeLine(e.type,e.layer));
+  const removed=Math.max(rawCount,plan.entities.length-entities.length,plan.roundManholeLinesRemoved||0);
+  return removed?{...plan,entities,roundManholeLinesRemoved:removed}:plan;
 }
 function dxfAttributeText(attribute) {
   const text=attribute.value.replace(/\\U\+([0-9A-F]{4})/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)))
@@ -234,6 +281,9 @@ function enrichDxfAttributes(plan) {
 function segmentDistance(p,a,b) {
   return distance(p,projectOnSegment(p,a,b));
 }
+function drawingTextDistance(text,line) {
+  return Math.min(...line.vertices.slice(1).map((b,i)=>segmentDistance(text.vertices[0],line.vertices[i],b)));
+}
 function projectOnSegment(p,a,b) {
   const x=b[0]-a[0],y=b[1]-a[1];
   const t=Math.max(0,Math.min(1,((p[0]-a[0])*x+(p[1]-a[1])*y)/(x*x+y*y||1)));
@@ -249,22 +299,28 @@ function pipeLabel(e,materialCodes={}) {
   const before=dn?text.slice(0,dn.index).trim():'';
   const after=dn?text.slice(dn.index+dn[0].length).trim():m[3];
   const combined=!!dn&&(/\+|\b\d+\s*[x×]/i.test(text)||text.match(/\bDN\s*\d+/gi)?.length>1||/^[x×/]\s*\d/i.test(after));
-  const materialToken=dn&&/^[\p{L}][\p{L}\d-]{0,19}$/u.test(before)?before.toUpperCase():'';
+  const suffix=dn&&!before?after.match(/^([\p{L}][\p{L}\d-]{0,19})\s*([<>\-–→← ]*)$/u):null;
+  const materialName=before||suffix?.[1]||'';
+  const materialToken=dn&&/^[\p{L}][\p{L}\d-]{0,19}$/u.test(materialName)?materialName.toUpperCase():'';
   const knownConcrete=!dn||/^(B|BE|BETON|BETONROHR)$/i.test(materialToken);
   const materialCode=dn&&!knownConcrete?materialToken:'';
   const mapped=materialCode&&Object.hasOwn(materialCodes,materialCode)?materialCodes[materialCode]:'';
   const size=Number(dn?dn[1]:m[2]);
-  const arrow=(dn&&!/^[<>\-–→← ]*$/.test(after)?'':after).replace(/\s/g,'');
+  const arrowText=suffix?suffix[2]:after;
+  const arrow=(dn&&!/^[<>\-–→← ]*$/.test(arrowText)?'':arrowText).replace(/\s/g,'');
   const left=/[<←]/.test(arrow),right=/[>→]/.test(arrow);
-  return {...e,caption:dn?[before,'DN '+size].filter(Boolean).join(' '):`${m[1]} ${m[2]}`,
+  return {...e,caption:dn?[before,'DN '+size,suffix?.[1]].filter(Boolean).join(' '):`${m[1]} ${m[2]}`,
     dn:!!dn,combined,materialCode,diameter:combined||size===0?null:size,
     material:combined?'':knownConcrete?'Beton':mapped,direction:combined||left===right?'':left?'links':'rechts'};
 }
 function linePipeValues(links=[]) {
   const single=field=>{
-    const values=[...new Set(links.filter(link=>link.aligned).map(link=>link.label[field])
-      .filter(value=>value!==null&&value!==''))];
-    return {value:values.length===1?values[0]:null,conflict:values.length>1};
+    const known=links.filter(link=>link.aligned&&link.label[field]!=null&&link.label[field]!=='');
+    const preferred=known.find(link=>link.preferred);
+    const confirmed=known.filter(link=>link.accepted);
+    const values=new Set((confirmed.length?confirmed:known).map(link=>link.label[field]));
+    return {value:preferred?preferred.label[field]:values.size===1?[...values][0]:null,
+      conflict:new Set(known.map(link=>link.label[field])).size>1};
   };
   const material=single('material'), diameter=single('diameter');
   return {material:material.value||'',diameter:diameter.value,conflict:material.conflict||diameter.conflict};
@@ -297,6 +353,7 @@ function soleEndpointIssue(match,code,range) {
     case 'ambiguous': return `Zwei ähnlich nahe Messpunkte (${fmt(match.d,3)} m und ${fmt(match.other.d,3)} m).`;
     case 'conflict': return `Widersprüchliche Messwerte für ${match.p.num}.`;
     case 'invalid': return 'Der manuell zugeordnete Messpunkt fehlt.';
+    case 'removed': return 'Der bisherige Messpunkt wurde entfernt. Bitte neu zuordnen.';
     case 'wrongCode': return 'Der zugeordnete Messpunkt hat keinen passenden Sohlenpunktcode.';
     default: return '';
   }
@@ -320,20 +377,46 @@ function analyse(project) {
     const raw=new Map(ds.rows.map(r=>[r.line,r.raw]));
     return ds.points.map(p=>({...p,ds:ds.id,source:ds.name,raw:raw.get(p.line)}));
   });
-  const entities=[
+  const sourceEntities=[
     ...project.plans.flatMap(p=>p.entities.map(e=>({...e,plan:p.id,source:p.name}))),
-    ...project.datasets.flatMap(ds=>(ds.xmlGeometry||[]).map(e=>({...e,source:ds.name})))
-  ];
+    ...project.datasets.flatMap(ds=>(ds.xmlGeometry||[]).map(e=>({...e,source:ds.name}))),
+    ...(project.drawingTexts||[]).map(({id,text,position})=>({id,text,vertices:[position],type:'TEXT',
+      layer:'Projekttexte',projectText:true,textPositionEdited:true}))
+  ].map(e=>{
+    if(!isDrawingText(e)) return e;
+    const edits=project.drawingTextEdits||{};
+    const position=project.drawingTextPositions?.[e.id];
+    if(Object.hasOwn(edits,e.id)) e={...e,originalText:e.text,text:edits[e.id]};
+    return position?{...e,vertices:[position,...e.vertices.slice(1)],textPositionEdited:true}:e;
+  });
+  const removedDrawingTextIds=new Set(project.removedDrawingTexts||[]);
+  const isRemovedDrawingText=e=>isDrawingText(e)&&removedDrawingTextIds.has(e.id);
+  const entities=sourceEntities.filter(e=>!isRemovedDrawingText(e));
   const lines=entities.filter(e=>['LINE','LWPOLYLINE','POLYLINE'].includes(e.type)&&e.vertices.length>1&&!e.closed&&!e.blockPart&&/^(rohrdurchlass|schachtsohle)$/i.test(e.layer));
-  const labels=entities.map(e=>pipeLabel(e,project.pipeMaterials)).filter(Boolean);
-  const byId=new Map([...points,...entities].map(p=>[p.id,p]));
+  const labels=entities.filter(e=>!e.projectText||Object.hasOwn(project.accepted,e.id)).map(e=>pipeLabel(e,project.pipeMaterials)||
+    (isDrawingText(e)&&Object.hasOwn(project.accepted,e.id)?
+      {...e,caption:e.text,material:'',diameter:null,direction:''}:null)).filter(Boolean);
+  const byId=new Map([...points,...sourceEntities].map(p=>[p.id,p]));
   const checks=[], alerts=new Set(), pairs=new Map(), associate=new Map(), duplicates=new Map(), chosenPoints=new Map();
   function warn(id,title,info,group='Konflikt',pointComparison=false,action) {
     checks.push({id,title,info,group,pointComparison,action});
     if(id&&isOpenCheck(group)) alerts.add(id);
   }
+  for(const id of removedDrawingTextIds) {
+    const text=byId.get(id);
+    if(isRemovedDrawingText(text)) warn(id,`Text entfernt · ${text.text}`,
+      text.projectText?'Zum Wiederherstellen anklicken.':'Original-DXF erhalten. Zum Wiederherstellen anklicken.','Hinweis');
+  }
   const byNumber=new Map();
   const excluded=new Set(project.excludedPoints||[]);
+  const removedPointIds=new Set(), removedEndpointIds=new Set();
+  for(const [id,removal] of Object.entries(project.pointRemovals||{})) {
+    for(const pointId of removal.ids) removedPointIds.add(pointId);
+    for(const endpoint of removal.ends) removedEndpointIds.add(JSON.stringify([endpoint.line,endpoint.index]));
+    const point=byId.get(id)||removal.ids.map(key=>byId.get(key)).find(Boolean);
+    if(point) warn(point.id,`Punkt entfernt · ${project.pointEdits?.[point.id]?.num||point.num||'Ohne Nummer'}`,
+      'Originalmessung erhalten. Zum Wiederherstellen anklicken.','Hinweis',false,{type:'removed-point',id});
+  }
   const csvPairPoints=new Set();
   for(const dataset of project.datasets) {
     if(!/\.csv$/i.test(dataset.name)) continue;
@@ -350,14 +433,14 @@ function analyse(project) {
       isybauKind:edit.isybauKind,isybauAttr:edit.isybauAttr,originalPoint:p}:p;
     return [p.id,copy];
   }));
-  for(const p of working.values()) if(p.num) {
+  for(const p of working.values()) if(p.num&&!isZeroPointNumber(p.num)&&!removedPointIds.has(p.id)) {
     if(!byNumber.has(p.num)) byNumber.set(p.num,[]);
     byNumber.get(p.num).push(p);
   }
   for(const [num,items] of byNumber) {
     if(items.length<2) continue;
-    const active=items.filter(p=>!excluded.has(p.id));
-    const available=active.length?active:items;
+    const available=items.filter(p=>!excluded.has(p.id));
+    if(!available.length) continue;
     const first=available.find(p=>p.role==='Messpunkt')||available[0];
     const fieldsChanged=['x','y','z','code'].filter(key=>items.some(p=>p[key]!==first[key]));
     const conflict=fieldsChanged.some(key=>available.some(p=>p[key]!==first[key]));
@@ -389,19 +472,24 @@ function analyse(project) {
     }
   }
   const projectPoint=p=>{
-    if(!p) return p;
+    if(!p||removedPointIds.has(p.id)) return undefined;
     const current=working.get(p.id)||p;
     if(excluded.has(current.id)) {
       const replacement=chosenPoints.get(current.num)||byNumber.get(current.num)?.find(q=>!excluded.has(q.id));
-      if(replacement) return working.get(replacement.id);
+      return replacement?working.get(replacement.id):undefined;
     }
     return working.get(chosenPoints.get(current.num)?.id||current.id)||p;
   };
-  const activePoints=points.filter(p=>projectPoint(p).id===p.id).map(projectPoint);
+  const activePoints=points.map(projectPoint).filter((p,i)=>p?.id===points[i].id);
+  for(const p of activePoints) if(isZeroPointNumber(p.num)&&p.role!=='ISYBAU-Geometrie')
+    warn(p.id,'Punktnummer 0 vergeben',`${p.source} · Zeile ${p.line}. Bitte eine eigene Punktnummer eintragen.`,
+      'Konflikt',false,{type:'point-number'});
   for(const [id,p] of working) byId.set(id,p);
   for(const holding of project.holdings||[]) {
     const edit=editForLine(project,holding.id);
     const ends=['start','end'].map((key,i)=>{
+      const last=byId.get(edit[key])||byId.get(holding[key]);
+      if(removedPointIds.has(last?.id)) return pointXY(last);
       const base=projectPoint(byId.get(holding[key]));
       const p=projectPoint(byId.get(edit[key]))||base;
       return p?pointXY(p):holding.lastVertices?.[i];
@@ -437,6 +525,7 @@ function analyse(project) {
       const lid=working.get(row.main),sole=working.get(row.sole);
       if(!lid || !sole) continue;
       const prefer=(p)=>{
+        if(removedPointIds.has(p.id)) return undefined;
         if(chosenPoints.has(p.num)) return projectPoint(p);
         const candidates=(byNumber.get(p.num)||[]).filter(q=>!excluded.has(q.id)&&q.role==='Messpunkt'&&q.code===p.code);
         const first=candidates[0];
@@ -447,12 +536,13 @@ function analyse(project) {
       const a=correction?.deck?projectPoint(working.get(correction.deck)):prefer(lid);
       const b=correction?.sole?projectPoint(working.get(correction.sole)):prefer(sole);
       shaftRows.set(row.main,{id:row.main,source:ds.name,line:row.line,lid,sole,a,b,correction,
-        omitted:!!correction?.omit,valid:a?.code==='5200'&&b?.code==='5280'&&!!a.num&&!!b.num&&a.num!==b.num,
+        omitted:!!correction?.omit,valid:a?.code==='5200'&&b?.code==='5280'&&!!a.num&&!!b.num&&
+          ![a.num,b.num].some(isZeroPointNumber)&&a.num!==b.num,
         reported:row.distance});
     }
   }
   const shaftGroups=new Map(), rowsByPoint=new Map(), activePartners=new Map();
-  const shaftKey=p=>p?.num||p?.id;
+  const shaftKey=p=>p?.num&&!isZeroPointNumber(p.num)?p.num:p?.id;
   for(const row of shaftRows.values()) {
     for(const key of new Set([row.lid,row.sole,row.a,row.b].map(shaftKey).filter(Boolean))) {
       if(!rowsByPoint.has(key)) rowsByPoint.set(key,[]);
@@ -503,6 +593,7 @@ function analyse(project) {
     }
   }
   const byLine=new Map(), unclearArrows=new Set(), pendingMaterials=new Map();
+  const attachableLines=new Map(lines.map(line=>[line.id,line]));
   for(const label of labels) {
     const labelRange=label.dn?project.dnRange??defaultDnRange:project.range;
     if(label.combined) warn(label.id,`Mehrere Rohrangaben · ${label.text}`,
@@ -512,18 +603,25 @@ function analyse(project) {
       if(current) current.count++;
       else pendingMaterials.set(label.materialCode,{id:label.id,count:1});
     }
-    const candidates=lines.filter(l=>!l.native&&l.plan===label.plan).map(line=>({line,
-      d:Math.min(...line.vertices.slice(1).map((b,i)=>segmentDistance(label.vertices[0],line.vertices[i],b)))}))
+    const candidates=label.projectText?[]:lines.filter(l=>!l.native&&l.plan===label.plan).map(line=>({line,d:drawingTextDistance(label,line)}))
       .filter(c=>c.d<=labelRange+(labelRange>0?dxfDistanceTolerance:0)).sort((a,b)=>a.d-b.d);
+    const acceptedId=Object.hasOwn(project.accepted,label.id)?project.accepted[label.id]:'';
+    const manual=attachableLines.get(acceptedId);
+    if(acceptedId&&!manual) {
+      warn(label.id,`Zugeordnete Haltung fehlt · ${label.text}`,'Ordne den Text bei Bedarf einer anderen Haltung zu.','Hinweis');
+      continue;
+    }
+    if(manual&&!candidates.some(c=>c.line.id===manual.id)) candidates.unshift({line:manual,d:drawingTextDistance(label,manual)});
     if(!candidates.length) {
       warn(label.id,`Text ohne Linie · ${label.text}`,`Kein Treffer im Suchabstand von ${fmt(labelRange)} m.`,'Beschriftung');
       continue;
     }
-    const accepted=candidates.find(c=>c.line.id===project.accepted[label.id]);
+    const accepted=candidates.find(c=>c.line.id===acceptedId);
     const choice=accepted||candidates[0];
     const aligned=!!accepted||candidates.length===1;
     const direction=aligned?directionAlongLine(label,choice.line):0;
-    const link={label,candidates,choice,accepted:!!accepted,aligned,direction,range:labelRange};
+    const preferred=!!accepted&&editForLine(project,choice.line.id).pipeText===label.id;
+    const link={label,candidates,choice,accepted:!!accepted,preferred,aligned,direction,range:labelRange};
     associate.set(label.id,link);
     if(!byLine.has(choice.line.id)) byLine.set(choice.line.id,[]);
     byLine.get(choice.line.id).push(link);
@@ -565,13 +663,14 @@ function analyse(project) {
     const ends=vertices.map((v,i)=>{
       const originalId=line.native?[line.holding.start,line.holding.end][i]:null;
       const original=projectPoint(byId.get(originalId));
-      const automatic=line.native?
+      const removed=removedEndpointIds.has(JSON.stringify([line.id,i]))||removedPointIds.has(originalId);
+      const automatic=removed?{status:'removed'}:line.native?
         (isSolePoint(original)?{p:original,status:'linked',manual:true}:{status:original?'wrongCode':'invalid'}):
         endCandidate(v,candidates,soleRange,conflicts);
       if(!ids[i]) return automatic;
       const p=projectPoint(byId.get(ids[i]));
       return isSolePoint(p)?{p,...(line.native?{}:{d:distance(v,pointXY(p))}),status:'linked',manual:true,automatic}:
-        {status:p?'wrongCode':'invalid',manual:true,automatic};
+        {status:p?'wrongCode':removedPointIds.has(ids[i])?'removed':'invalid',manual:true,automatic};
     });
     endpoint.set(line.id,ends);
     const via=(edit.via||[]).map(id=>projectPoint(byId.get(id)));
@@ -623,5 +722,6 @@ function analyse(project) {
     warn(id,conflict?'Widersprüchliche Rohrangaben':'Mehrere Texte an einer Linie',
       links.map(l=>l.label.text).join(' · '),'Beschriftung');
   }
-  return {points,activePoints,entities,lines,labels,checks,alerts,byId,associate,byLine,endpoint,pairs,shaftRows,shaftGroups,flowByLine,linesByPoint,duplicates,projectPoint};
+  return {points,activePoints,entities,lines,labels,checks,alerts,byId,associate,byLine,endpoint,pairs,shaftRows,shaftGroups,
+    flowByLine,linesByPoint,duplicates,removedPointIds,isRemovedDrawingText,projectPoint};
 }

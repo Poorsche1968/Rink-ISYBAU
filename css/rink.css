@@ -33,6 +33,8 @@ dialog{max-width:min(800px,calc(100vw - 28px));width:740px;max-height:calc(100dv
 .logomark.has-logo.logo-light{background:#fff;padding:4px 6px}
 .logomark img{display:block;max-width:116px;max-height:32px;object-fit:contain}
 @media(max-width:870px){.logomark img{max-width:88px}}
+.logomark.rink-logo{max-width:none;height:auto;min-height:42px}
+.logomark.rink-logo img{max-width:clamp(112px,19.2vw,212px);max-height:56px;width:auto;height:auto}
 .modal-foot .remove-connection{margin-right:auto;color:#9a3530}
 .project-top{width:clamp(180px,27vw,360px)}
 .project-top button{height:auto;max-width:100%;padding:2px 6px;margin-left:-7px;justify-content:flex-start}
@@ -40,3 +42,28 @@ dialog{max-width:min(800px,calc(100vw - 28px));width:740px;max-height:calc(100dv
 .project-top button:hover{background:#274656}
 .project-top button svg{width:13px;height:13px;color:#b1c8d6}
 dialog.narrow:has(#renameForm){width:560px}
+.point-actions{display:flex;flex-wrap:wrap;gap:6px}
+.point-actions .remove-connection{color:#9a3530}
+.invalid-point-number{background:#ffede9;color:#9a3530;font-weight:700}
+.import-numbering{margin:8px 0}
+.modal-foot .footer-preference{margin-right:auto;white-space:normal}
+body{-webkit-user-select:none;user-select:none}
+input,textarea,[contenteditable="true"],[contenteditable="plaintext-only"]{-webkit-user-select:text;user-select:text}
+.plan-context-menu{position:fixed;z-index:10;display:grid;min-width:205px;max-height:calc(100dvh - 8px);overflow:auto;padding:4px;background:#fff;border:1px solid #c9dde4;border-radius:8px;box-shadow:0 6px 22px #18394a33}.plan-context-menu button{min-height:32px;justify-content:flex-start;padding:4px 9px}.plan-context-menu .remove-connection{color:#a72922}
+.settings-layout{display:grid;grid-template-columns:168px minmax(0,1fr);gap:20px;min-height:320px}
+.settings-tabs{display:grid;align-content:start;gap:4px;padding-right:12px;border-right:1px solid var(--edge)}
+.settings-tabs button{min-height:38px;justify-content:flex-start;padding:0 10px;font-weight:600}
+.settings-tabs button[aria-selected="true"]{background:#e3f3ef;color:#006c5f;border-color:#c3e6dc}
+.settings-content{min-width:0}
+.settings-panel h3{margin:0 0 15px;font-size:17px}
+.settings-panel h4{margin:16px 0 8px;padding-top:12px;border-top:1px solid var(--edge);font-size:13px}
+.settings-panel h3+h4{margin-top:0;padding-top:0;border-top:0}
+.settings-panel .form-field,.settings-panel details{margin-bottom:10px}
+.settings-panel details{border:1px solid var(--edge);border-radius:6px;padding:8px 10px}
+.settings-panel summary{cursor:pointer;font-weight:600}
+.settings-panel details p{margin:8px 0 0}
+.settings-panel input[type="file"]{max-width:100%;margin-top:3px}
+.settings-panel .checkbox{min-height:30px}
+@media(max-width:550px){.settings-layout{grid-template-columns:minmax(0,1fr);gap:14px}.settings-tabs{grid-template-columns:repeat(2,minmax(0,1fr));border-right:0;border-bottom:1px solid var(--edge);padding:0 0 8px}.settings-tabs button{padding:0 6px}}
+.map-bar{height:auto;min-height:46px;flex-wrap:wrap;padding-top:7px;padding-bottom:7px}
+.map-actions{flex-wrap:wrap;gap:6px;max-width:100%}

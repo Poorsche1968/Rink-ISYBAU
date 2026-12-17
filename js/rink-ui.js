@@ -31,15 +31,38 @@ document.querySelectorAll('[data-icon]').forEach(e=>{e.innerHTML=icon(e.dataset.
 const $=id=>document.getElementById(id);
 let project, analysis, selected='', labels=true, tab='checks', hiddenCodes=new Set(), hiddenLayers=new Set(), toastTimer, pending=[], issues=[], index=0, dirty=false;
 let pointPick=null, pendingArchives=[];
+let movingText='', assigningText='', newText='';
+let importNumbering={prefix:'P-',start:'1',accepted:false};
 const editHistory=[], redoHistory=[];
 const historyLimit=5;
 let editRevision=0, savedRevision=0, nextRevision=0;
-const logoStorageKey='rink-isybau.public.brand-logo.v1';
-const logoBackgroundKey='rink-isybau.public.brand-background.v1';
+const logoStorageKey='rink-isybau.brand-logo.v1';
+const holdingRemovalStorageKey='rink-isybau.confirm-holding-removal.v1';
+let confirmHoldingRemovalEnabled=true;
+try {confirmHoldingRemovalEnabled=globalThis.localStorage.getItem(holdingRemovalStorageKey)!=='off';} catch {}
+function setHoldingRemovalConfirmation(enabled) {
+  confirmHoldingRemovalEnabled=enabled;
+  try {globalThis.localStorage.setItem(holdingRemovalStorageKey,enabled?'on':'off');} catch {}
+}
+const drawingTextRemovalStorageKey='rink-isybau.confirm-drawing-text-removal.v1';
+let confirmDrawingTextRemovalEnabled=true;
+try {confirmDrawingTextRemovalEnabled=globalThis.localStorage.getItem(drawingTextRemovalStorageKey)!=='off';} catch {}
+function setDrawingTextRemovalConfirmation(enabled) {
+  confirmDrawingTextRemovalEnabled=enabled;
+  try {globalThis.localStorage.setItem(drawingTextRemovalStorageKey,enabled?'on':'off');} catch {}
+}
+const pointRemovalStorageKey='rink-isybau.confirm-point-removal.v1';
+let confirmPointRemovalEnabled=true;
+try {confirmPointRemovalEnabled=globalThis.localStorage.getItem(pointRemovalStorageKey)!=='off';} catch {}
+function setPointRemovalConfirmation(enabled) {
+  confirmPointRemovalEnabled=enabled;
+  try {globalThis.localStorage.setItem(pointRemovalStorageKey,enabled?'on':'off');} catch {}
+}
+const logoBackgroundKey='rink-isybau.brand-background.v1';
 const logoLimit=1024*1024;
 const validLogo=logo=>typeof logo==='string'&&logo.length<=Math.ceil(logoLimit/3)*4+40&&
   /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(logo);
-let localLogo='', localLogoBackground='dark';
+let localLogo=bundledBrandLogo, localLogoBackground='dark';
 try {
   const saved=globalThis.localStorage.getItem(logoStorageKey);
   if(saved===''||validLogo(saved)) localLogo=saved;
@@ -48,10 +71,12 @@ try {
 let displayedLogo;
 function renderLogo() {
   const logo=project.logo??localLogo;
-  $('brandLogo').classList.toggle('logo-light',!!logo&&(project.logoBackground??localLogoBackground)==='light');
+  const builtIn=logo===bundledBrandLogo;
+  $('brandLogo').classList.toggle('logo-light',!!logo&&!builtIn&&(project.logoBackground??localLogoBackground)==='light');
   if(logo===displayedLogo) return;
-  $('brandLogo').innerHTML=logo?`<img src="${esc(logo)}" alt="Eigenes Logo">`:icon('logo');
+  $('brandLogo').innerHTML=logo?`<img src="${esc(logo)}" alt="${builtIn?'Vermessungsbüro Rink':'Eigenes Logo'}">`:icon('logo');
   $('brandLogo').classList.toggle('has-logo',!!logo);
+  $('brandLogo').classList.toggle('rink-logo',builtIn);
   displayedLogo=logo;
 }
 async function readLogo(file) {
@@ -84,6 +109,9 @@ const dlg=$('dialog');
 const map=createMap($('canvas'),$('overviewCanvas'),{
   select:id=>selectObject(id),
   pick:ids=>mapPointHit(ids),
+  contextMenu:showPlanContextMenu,
+  placeText:placeDrawingText,
+  assignText:assignTextToMapHolding,
   osm:setOsmStatus,
   cursor:xy=>{$('cursor').textContent=xy&&analysis?.byId.size?`R ${fmt(xy[0],3)}    H ${fmt(xy[1],3)}`:'';},
   scale:(meters,pixels)=>{
@@ -123,6 +151,10 @@ function navigateEdits(from,to,message) {
   entry.restorePreferences?.();
   exchangeOptions=null;
   pointPick=null;
+  movingText='';
+  assigningText='';
+  newText='';
+  closePlanContextMenu();
   analysis=analyse(project);
   selected=analysis.byId.has(entry.selected)?entry.selected:'';
   render();
@@ -141,6 +173,9 @@ function render() {
   $('crsLabel').textContent=project.confirmed?`EPSG:${project.crs}${project.prefix?' · mit Präfix':''}`:project.crs?`UTM / GK · Bezug prüfen`:'Bezugssystem offen';
   $('crs').querySelector('.status-dot').classList.toggle('good',project.confirmed);
   const {activePoints,entities,checks,alerts,endpoint,flowByLine}=analysis;
+  if(movingText&&(!isDrawingText(analysis.byId.get(movingText))||
+    analysis.isRemovedDrawingText(analysis.byId.get(movingText)))) movingText='';
+  if(assigningText&&(!canAssignDrawingText(assigningText)||!analysis.lines.length)) assigningText='';
   const picking=pointPick?{
     ids:new Set(eligibleMapPoints().map(p=>p.id)),
     vertex:mapPickVertex(),
@@ -148,20 +183,27 @@ function render() {
   }:null;
   const shownPoints=activePoints.filter(p=>!hiddenCodes.has(p.code)||picking?.ids.has(p.id));
   const shownEntities=entities.filter(e=>!hiddenLayers.has(e.layer));
-  $('mapEmpty').hidden=!!(activePoints.length||entities.length);
+  $('mapEmpty').hidden=!!(activePoints.length||entities.length||newText);
   $('overview').hidden=!activePoints.length&&!entities.length;
   $('checkCount').textContent=checks.filter(check=>isOpenCheck(check.group)).length;
   $('textToggle').classList.toggle('active',labels);
   $('textToggle').setAttribute('aria-pressed',String(labels));
-  $('pointPickBar').hidden=!picking;
+  $('pointPickBar').hidden=!picking&&!movingText&&!assigningText&&!newText;
   $('newHolding').setAttribute('aria-pressed',String(!!pointPick?.creating));
+  $('newText').classList.toggle('active',!!newText);
   if(picking) {
     const start=analysis.byId.get(pointPick.startId);
     $('pointPickTitle').textContent=pointPick.creating?(start?'Endpunkt der neuen Haltung wählen':'Startpunkt der neuen Haltung wählen'):
       pointPick.end===0?'Sohlenpunkt für den Linienanfang wählen':'Sohlenpunkt für das Linienende wählen';
     $('pointPickSubtitle').textContent=start?`Startpunkt ${start.num||'ausgewählt'} · Jetzt den Endpunkt anklicken`:'Markierten Messpunkt anklicken';
+  } else if(movingText||newText) {
+    $('pointPickTitle').textContent=newText?'Text im Lageplan platzieren':'Neue Textposition wählen';
+    $('pointPickSubtitle').textContent='Linksklick setzt die Position. Esc bricht ab.';
+  } else if(assigningText) {
+    $('pointPickTitle').textContent='Haltung im Plan anklicken';
+    $('pointPickSubtitle').textContent='Erkanntes Material und erkannter Durchmesser werden übernommen.';
   }
-  $('canvas').classList.toggle('picking',!!picking);
+  $('canvas').classList.toggle('picking',!!picking||!!movingText||!!assigningText||!!newText);
   const osm=osmSettings();
   $('osmCredit').hidden=!osm;
   $('osm').setAttribute('aria-pressed',String(!!osm));
@@ -172,13 +214,17 @@ function render() {
     if(osm.creditUrl) credit.href=osm.creditUrl;
     else credit.removeAttribute('href');
   }
-  map.setScene({points:shownPoints,entities:shownEntities,selected,alerts,labels,endpoint,picking,osm,
+  map.setScene({points:shownPoints,entities:shownEntities,selected,alerts,labels,endpoint,picking,movingText:movingText||!!newText,assigningText,osm,
     links:[...analysis.associate.values()],labelLinks:analysis.associate,lineLinks:analysis.byLine,flowByLine});
   renderLayers();renderChecks();renderDetails();
 }
 function selectObject(id,focus=false,force=false) {
   if(!analysis.byId.has(id)) return;
+  closePlanContextMenu();
   pointPick=null;
+  movingText='';
+  assigningText='';
+  newText='';
   selected=id;
   if(focus) {
     const item=analysis.byId.get(id);
@@ -195,7 +241,7 @@ function renderLayers() {
   const values=[...new Set([...standardCodes,...points.map(p=>p.code)])];
   const countBy=(xs,key)=>xs.reduce((obj,x)=>obj.set(x[key],(obj.get(x[key])||0)+1),new Map());
   const counts=countBy(points,'code');
-  const layerCounts=countBy(analysis.entities.filter(e=>!e.blockPart&&!e.xml&&!e.native),'layer');
+  const layerCounts=countBy(analysis.entities.filter(e=>!e.blockPart&&!e.xml&&!e.native&&!e.projectText),'layer');
   const xmlCounts=countBy(analysis.entities.filter(e=>e.xml),'layer');
   const planLayers=[...new Set([...layerCounts.keys(),...project.plans.flatMap(p=>p.layers)])];
   const order=x=>x==='Rohrdurchlass'?0:x==='Schachtsohle'?1:2;
@@ -238,6 +284,8 @@ function renderChecks() {
   const action=c=>{
     if(c.action?.type==='shaft-pairs') return `data-check-shaft="${esc(c.action.id)}"`;
     if(c.action?.type==='line-ends') return `data-check-line="${esc(c.id)}" data-check-end="${c.action.end}"`;
+    if(c.action?.type==='removed-point') return `data-select="${esc(c.id)}"`;
+    if(c.action?.type==='point-number') return `data-edit-point="${esc(c.id)}"`;
     return c.id?`data-${c.pointComparison?'compare-point':'select'}="${esc(c.id)}"`:'disabled';
   };
   $('checksBody').innerHTML=checks.length?checks.map(c=>`<button class="check-row" ${action(c)} title="${esc(c.info)}"><span class="tag${checkTone[c.group]||''}">${esc(c.group)}</span><span class="summary">${esc(c.title)}</span><span class="muted">${esc(c.info)}</span>${icon(c.action||c.pointComparison?'pencil':'next')}</button>`).join(''):'<div class="checks-empty">Keine Prüfhinweise vorhanden.</div>';
@@ -278,9 +326,18 @@ function removeSource(id) {
   project.excludedPoints=[...excluded];
   for(const num of Object.keys(project.pointChoices||{})) if(removedPoints.has(project.pointChoices[num])) delete project.pointChoices[num];
   for(const key of removedPoints) delete (project.pointEdits||{})[key];
+  if(project.pointRemovals) project.pointRemovals=Object.fromEntries(
+    Object.entries(project.pointRemovals).map(([id,entry])=>[id,{...entry,
+      ids:entry.ids.filter(key=>!removedPoints.has(key)),ends:entry.ends.filter(end=>!removedGeometry.has(end.line))
+    }]).filter(([,entry])=>entry.ids.length));
   if(project.shaftPairEdits) project.shaftPairEdits=Object.fromEntries(
     Object.entries(project.shaftPairEdits).filter(([id])=>!removedPoints.has(id)));
   for(const key of removedGeometry) delete (project.lineEdits||{})[key];
+  if(project.removedDrawingTexts) project.removedDrawingTexts=project.removedDrawingTexts.filter(id=>!removedGeometry.has(id));
+  if(project.drawingTextEdits) project.drawingTextEdits=Object.fromEntries(
+    Object.entries(project.drawingTextEdits).filter(([id])=>!removedGeometry.has(id)));
+  if(project.drawingTextPositions) project.drawingTextPositions=Object.fromEntries(
+    Object.entries(project.drawingTextPositions).filter(([id])=>!removedGeometry.has(id)));
   for(const [key,value] of Object.entries(project.accepted)) if(removedGeometry.has(key)||removedGeometry.has(value)) delete project.accepted[key];
   pointPick=null;dlg.close();refreshData();
   if(!analysis.byId.has(selected)) selected='';
@@ -297,19 +354,34 @@ function renderDetails() {
   }
   const header=(name,sub,i)=>`<div class="object"><div class="object-icon">${icon(i)}</div><div><strong>${esc(name)}</strong><small>${esc(sub)}</small></div></div>`;
   const issue=analysis.alerts.has(p.id);
+  if(analysis.isRemovedDrawingText(p)) {
+    $('details').innerHTML=header(p.text,'Text aus Projekt entfernt','text')+
+      `<button class="secondary" data-restore-drawing-text="${esc(p.id)}">Text wiederherstellen</button>`+
+      (p.projectText?'':heading('ZEICHNUNG')+props([['Ebene',p.layer],['Datei',p.source]]));
+    return;
+  }
   if(p.removed) {
     $('details').innerHTML=header(p.object||p.layer,'Haltung entfernt','line')+
       `<button class="secondary" data-restore-holding="${esc(p.id)}">Haltung wiederherstellen</button>`;
     return;
   }
   if(!p.vertices) {
+    const removal=Object.entries(project.pointRemovals||{}).find(([,entry])=>entry.ids.includes(p.id));
+    if(removal) {
+      $('details').innerHTML=header(p.num||`Messpunkt · Zeile ${p.line}`,'Punkt aus Projekt entfernt','target')+
+        `<button class="secondary" data-restore-project-point="${esc(removal[0])}">Punkt wiederherstellen</button>`+
+        heading('IMPORTQUELLE')+props([['Datei',p.source],['Zeile / Datensatz',p.line]]);
+      return;
+    }
     const pair=analysis.pairs.get(p.id);
     const lines=analysis.linesByPoint.get(p.id)||[];
     const duplicate=analysis.duplicates.get(p.id);
-    const editable=p.role!=='ISYBAU-Geometrie'&&analysis.projectPoint(p)===p&&(!duplicate?.conflict||duplicate.chosen);
+    const removable=canRemoveProjectPoint(p);
+    const editable=canEditProjectPoint(p,duplicate);
     $('details').innerHTML=header(p.num||`Messpunkt · Zeile ${p.line}`,pointCodeName(p.code,p.role),'target')+
       (issue?'<div class="notice">Punktnummer oder Werte prüfen. Alle Eingaben bleiben erhalten.</div>':'')+
-      (editable?`<button class="secondary" data-edit-point="${esc(p.id)}">Projektpunkt bearbeiten</button>`:'')+
+      (removable?`<div class="point-actions">${editable?`<button class="secondary" data-edit-point="${esc(p.id)}">Punkt bearbeiten</button>`:''}
+        <button class="secondary remove-connection" data-confirm-point-removal="${esc(p.id)}">${icon('trash')} Punkt löschen</button></div>`:'')+
       heading('KOORDINATEN')+props([['Punktcode',p.code||'–'],['Rechtswert',fmt(p.x,3),true],['Hochwert',fmt(p.y,3),true],['Höhe',p.z===null?'–':fmt(p.z,3)+' m',true]])+
       (p.originalPoint?heading('ORIGINALWERTE')+props([
         ['Punktnummer',p.originalPoint.num],['Punktcode',p.originalPoint.code],
@@ -341,7 +413,8 @@ function renderDetails() {
   if(link) {
     relation=heading('LINIENZUORDNUNG')+props([['Treffer',link.candidates.length],['Suchabstand',fmt(link.range)+' m'],['Textabstand',fmt(link.choice.d,3)+' m'],['Status',link.accepted?'Bestätigt':link.candidates.length>1?'Bitte bestätigen':'Vorschlag']])+
       objectLink(link.choice.line);
-    if(link.candidates.length>1) relation+=`<form id="association"><label class="form-field">Linie auswählen<select name="line">${link.candidates.map(c=>`<option value="${esc(c.line.id)}" ${c===link.choice?'selected':''}>${esc(c.line.layer+' #'+(c.line.handle||'–'))} · ${fmt(c.d,3)} m</option>`).join('')}</select></label><button class="secondary" type="submit">Treffer bestätigen</button></form>`;
+    if(!isDrawingText(p)&&link.candidates.length>1)
+      relation+=`<button class="secondary" data-assign-drawing-text="${esc(p.id)}">Haltung im Plan wählen</button>`;
   } else if(fromLine) {
     relation=heading(allLinks.length>1?'BESCHRIFTUNGEN':'BESCHRIFTUNG')+props([['Textabstand',fmt(fromLine.choice.d,3)+' m'],['Suchabstand',fmt(project.range)+' m']])+allLinks.map(a=>objectLink(a.label)).join('');
   }
@@ -359,11 +432,17 @@ function renderDetails() {
   const openEnds=ends?.some(end=>end.status!=='linked');
   const flowNotice=flow?.conflict?`<div class="notice"><strong>Prüfen</strong> · ${flow.manualDirection?'Gewählte Fließrichtung':'DXF-Pfeil'} zeigt bergauf.</div>`:
     openEnds?'<div class="notice">Ordne dem offenen Linienende die gemessene Rohrsohle am zugehörigen Bauwerk zu. Für 3D-Länge und Gefälle braucht die Haltung beide Sohlenhöhen.</div>':'';
-  $('details').innerHTML=header(p.text||p.object||p.block||p.layer,p.native?'Haltung · im Plan angelegt':p.xml?'ISYBAU-XML · Kante':`DXF · ${p.type}${handle}`,p.text?'text':p.vertices.length>1?'line':'target')+
+  $('details').innerHTML=header(p.text||p.object||p.block||p.layer,p.projectText?'Projekttext · im Plan angelegt':p.native?'Haltung · im Plan angelegt':p.xml?'ISYBAU-XML · Kante':`DXF · ${p.type}${handle}`,p.text?'text':p.vertices.length>1?'line':'target')+
     blockAttributes+
+    (isDrawingText(p)?`<div class="point-actions"><button class="secondary" data-edit-drawing-text="${esc(p.id)}">${icon('pencil')} Text bearbeiten</button>
+      <button class="secondary remove-connection" data-confirm-text-removal="${esc(p.id)}" title="Text löschen (Entf)">${icon('trash')} Text löschen</button>
+      <button class="secondary" data-move-drawing-text="${esc(p.id)}">Text verschieben</button>
+      <button class="secondary" data-assign-drawing-text="${esc(p.id)}">${icon('line')} Text der Haltung hinzufügen</button>
+      ${Object.hasOwn(project.accepted,p.id)?`<button class="secondary" data-reset-text-assignment="${esc(p.id)}">Automatisch zuordnen</button>`:''}</div>`:'')+
     (flowNotice||(issue&&!flow?.deviation?`<div class="notice">${esc(analysis.checks.find(c=>c.id===p.id)?.info||'Zuordnung in der Prüfliste kontrollieren.')}</div>`:''))+
     (flow?.deviation?renderDeviation(geometry.id,flow.deviation):'')+
     (flow?`<div class="holding-actions"><button class="primary" data-edit-line="${esc(geometry.id)}">${icon('line')} Haltung bearbeiten</button>
+      <button class="secondary remove-connection" data-confirm-remove="${esc(geometry.id)}">${icon('trash')} Haltung löschen</button>
       ${flow.activeDirection?`<button class="secondary" data-reverse-line="${esc(geometry.id)}">Richtung umkehren</button>`:''}</div>`:'')+
     (flow?`<strong>Sohlenpunkt im Plan wählen</strong><div class="endpoint-actions">
       <button class="secondary" data-pick-line="${esc(geometry.id)}" data-pick-end="0">Linienanfang</button>
@@ -374,14 +453,14 @@ function renderDetails() {
       ['Material',attributes.material||suggested.material||'Offen'],
       ['Durchmesser',Number.isFinite(attributes.diameter??suggested.diameter)?String(attributes.diameter??suggested.diameter).replace('.',',')+' mm':'Offen'],
       ['Art',(attributes.kind??(geometry.layer.toLowerCase()==='rohrdurchlass'?'1':'0'))==='1'?'Anschlussleitung':'Haltung']
-    ])+`<button class="link" data-confirm-remove="${esc(geometry.id)}">Haltung entfernen</button>`:'')+
-    (pipe?heading('ROHRANGABEN AUS DXF')+props([
+    ]):'')+
+    (pipe?heading(p.projectText?'ROHRANGABEN AUS DEM TEXT':'ROHRANGABEN AUS DXF')+props([
       ['Material',pipe.material||(pipe.materialCode?`Offen · ${pipe.materialCode}`:'Offen')],
       ['Durchmesser',pipe.diameter===null?'Offen':pipe.diameter+' mm'],
       ...(pipe.combined?[['Status','Mehrere Rohrangaben · bitte zuordnen']]:[]),
       ['DXF-Länge horizontal',length===null?'–':fmt(length,3)+' m']]):'')+
     relation+
-    (p.native?'':
+    (p.native||p.projectText?'':
       heading(p.xml?'XML-GEOMETRIE':'ZEICHNUNG')+props([['Ebene',p.layer],['Datei',p.source],
         ...(p.xml?[['Horizontale Länge',length===null?'–':fmt(length,3)+' m']]:[]),...(p.block?[['Block',p.block]]:[])]));
 }
@@ -636,7 +715,7 @@ function applyShaftRowEdit(form) {
 }
 function showPointEditor(id) {
   const p=analysis.byId.get(id), duplicate=analysis.duplicates.get(id);
-  if(p?.vertices||p?.role==='ISYBAU-Geometrie'||analysis.projectPoint(p)!==p||duplicate?.conflict&&!duplicate.chosen||!p) return;
+  if(!canEditProjectPoint(p,duplicate)) return;
   const field=(key,label,value,mode='')=>`<label class="form-field">${esc(label)}
     <input type="text" name="${key}" ${mode} value="${esc(value)}"></label>`;
   const coord=(key,label)=>field(key,label,p[key]===null?'':String(p[key]).replace('.',','),'inputmode="decimal"');
@@ -650,14 +729,298 @@ function showPointEditor(id) {
     ${Object.hasOwn(surveyedPointAttributes,p.code)?exportSelect('isybauAttr','Gemessener Punkt im ISYBAU-Export',
       {'':p.code==='5300'?'Unbekannt (PAU)':'Anschlusspunkt (AP)',...surveyedPointAttributes[p.code]},p.isybauAttr||''):''}</div>
   <p>Originaldatei und Originalwerte bleiben erhalten.</p><div id="modalError" class="error" role="alert"></div></form>`,
+    `<button class="secondary remove-connection" data-confirm-point-removal="${esc(id)}">Punkt löschen</button>`+
     (p.originalPoint?`<button class="secondary" data-reset-point-edit="${esc(id)}">Originalwerte wiederherstellen</button>`:'')+cancelButton+
     '<button type="submit" form="pointEditForm" class="primary">Übernehmen</button>');
+}
+function canRemoveProjectPoint(p) {
+  return !!p&&!p.vertices&&p.role!=='ISYBAU-Geometrie'&&analysis.projectPoint(p)===p;
+}
+function canEditProjectPoint(p,duplicate) {
+  return canRemoveProjectPoint(p)&&(!duplicate?.conflict||!!duplicate.chosen);
+}
+function closePlanContextMenu(restoreFocus=false) {
+  const menu=$('planContextMenu');
+  if(menu.hidden) return;
+  menu.hidden=true;
+  if(restoreFocus) $('canvas').focus({preventScroll:true});
+}
+function showPlanContextMenu(id,x,y) {
+  const item=analysis.byId.get(id);
+  if(dlg.open||!item) return false;
+  const flow=analysis.flowByLine.get(id);
+  const duplicate=analysis.duplicates.get(id);
+  const button=(label,action,options='')=>
+    `<button type="button" data-${action}="${esc(id)}" ${options}>${esc(label)}</button>`;
+  let title, actions;
+  if(isDrawingText(item)&&!analysis.isRemovedDrawingText(item)) {
+    title='Textaktionen';
+    actions=button('Text bearbeiten','edit-drawing-text')+
+      button('Text löschen','confirm-text-removal','class="remove-connection"')+
+      button('Text verschieben','move-drawing-text')+
+      button('Text der Haltung hinzufügen','assign-drawing-text');
+  } else if(flow) {
+    title='Haltungsaktionen';
+    actions=button('Haltung bearbeiten','edit-line')+
+      button('Haltung löschen','confirm-remove','class="remove-connection"')+
+      (flow.activeDirection?button('Fließrichtung umkehren','reverse-line'):'')+
+      button('Sohlenpunkt am Linienanfang wählen','pick-line','data-pick-end="0"')+
+      button('Sohlenpunkt am Linienende wählen','pick-line','data-pick-end="1"')+
+      (flow.deviation?.reviewKey?button(flow.deviation.reviewed?'Prüfung zurücknehmen':
+        'DXF-Abweichung als geprüft markieren','review-line'):'');
+  } else if(canRemoveProjectPoint(item)) {
+    title='Punktaktionen';
+    actions=(canEditProjectPoint(item,duplicate)?button('Punkt bearbeiten','edit-point'):'')+
+      button('Punkt löschen','confirm-point-removal','class="remove-connection"')+
+      (duplicate?button('Punktwerte vergleichen','compare-point'):'');
+  } else return false;
+  selectObject(id);
+  const menu=$('planContextMenu');
+  menu.setAttribute('aria-label',title);
+  menu.innerHTML=actions;
+  menu.hidden=false;
+  menu.style.left=Math.max(4,Math.min(x,innerWidth-menu.offsetWidth-4))+'px';
+  menu.style.top=Math.max(4,Math.min(y,innerHeight-menu.offsetHeight-4))+'px';
+  menu.querySelector('button').focus({preventScroll:true});
+  return true;
+}
+function beginDrawingTextMove(id) {
+  const text=analysis.byId.get(id);
+  if(!isDrawingText(text)||analysis.isRemovedDrawingText(text)) return;
+  pointPick=null;
+  assigningText='';
+  newText='';
+  selected=movingText=id;
+  hiddenLayers.delete(text.layer);
+  labels=true;
+  render();
+  $('canvas').focus({preventScroll:true});
+}
+function showNewDrawingText() {
+  cancelMapPointPick();
+  dialog('Text hinzufügen',`<form id="newTextForm">
+    <label class="form-field">Text<input name="drawingText" type="text" maxlength="2000" required autofocus></label>
+    <div id="modalError" class="error" role="alert"></div></form>`,
+    cancelButton+'<button type="submit" form="newTextForm" class="primary">Im Plan platzieren</button>',true);
+}
+function beginNewDrawingText(value) {
+  const text=String(value??'').trim();
+  if(!text||text.length>2000) return modalError('Gib einen Text mit 1 bis 2000 Zeichen ein.');
+  dlg.close();
+  newText=text;
+  labels=true;
+  render();
+  $('canvas').focus({preventScroll:true});
+}
+function placeDrawingText(position) {
+  if(!position.every(Number.isFinite)) return;
+  if(newText) {
+    const id=uid();
+    recordEdit('Text hinzufügen');
+    project.drawingTexts=[...(project.drawingTexts||[]),{id,text:newText,position}];
+    newText='';
+    selected=id;
+    refreshData();
+    return;
+  }
+  if(!movingText) return;
+  const id=movingText;
+  movingText='';
+  const text=analysis.byId.get(id);
+  if(!isDrawingText(text)||analysis.isRemovedDrawingText(text)) {
+    render();
+    return;
+  }
+  if(text.textPositionEdited&&position.every((value,i)=>value===text.vertices[0][i])) {
+    render();
+    return;
+  }
+  recordEdit('Text verschieben');
+  if(text.projectText) project.drawingTexts=project.drawingTexts.map(t=>t.id===id?{...t,position}:t);
+  else project.drawingTextPositions={...project.drawingTextPositions,[id]:position};
+  refreshData();
+  toast('Text verschoben.');
+}
+function showDrawingTextEditor(id) {
+  const text=analysis.byId.get(id);
+  if(!isDrawingText(text)||analysis.isRemovedDrawingText(text)) return;
+  dialog('Text bearbeiten',`<form id="drawingTextForm">
+    <input type="hidden" name="textId" value="${esc(id)}">
+    <label class="form-field">Text<input name="drawingText" type="text" maxlength="2000" value="${esc(text.text)}" required autofocus></label>
+    ${text.originalText!==undefined?`<p>Text in der Original-DXF: ${esc(text.originalText)}</p>`:''}
+    <p>Rink wertet Rohrangaben aus dem geänderten Text neu aus.</p>
+    <div id="modalError" class="error" role="alert"></div></form>`,
+    (text.originalText!==undefined?`<button class="secondary" data-reset-drawing-text="${esc(id)}">Originaltext wiederherstellen</button>`:'')+
+    cancelButton+'<button type="submit" form="drawingTextForm" class="primary">Übernehmen</button>',true);
+}
+function updateDrawingText(id,value) {
+  const text=analysis.byId.get(id);
+  if(!isDrawingText(text)||analysis.isRemovedDrawingText(text)) return;
+  const original=text.originalText??text.text;
+  const next=value===undefined?original:String(value).trim();
+  if(!next||next.length>2000) return modalError('Gib einen Text mit 1 bis 2000 Zeichen ein.');
+  if(next!==text.text) {
+    recordEdit('Text bearbeiten');
+    if(text.projectText) project.drawingTexts=project.drawingTexts.map(t=>t.id===id?{...t,text:next}:t);
+    else {
+      project.drawingTextEdits={...project.drawingTextEdits};
+      if(next===original) delete project.drawingTextEdits[id];
+      else project.drawingTextEdits[id]=next;
+    }
+    refreshData();
+  }
+  dlg.close();
+}
+function confirmHoldingRemoval(id) {
+  const line=analysis.byId.get(id);
+  if(!line||!analysis.flowByLine.has(id)) return;
+  if(!confirmHoldingRemovalEnabled) return setHoldingRemoved(id,true);
+  dialog('Verbindung entfernen',`<p>Verbindung ${esc(line.object)} aus dem Projekt entfernen?</p>
+    <p>${line.native?'Die Messpunkte bleiben erhalten.':'Die Messpunkte und die ursprüngliche DXF-Linie bleiben erhalten.'} Du kannst die Verbindung über die Prüfliste wiederherstellen.</p>`,`
+    <label class="checkbox footer-preference"><input type="checkbox" id="skipHoldingRemovalConfirmation"> Nicht mehr nachfragen</label>`+cancelButton+
+    `<button class="primary" data-remove-holding="${esc(id)}">Entfernen</button>`,true);
+}
+function setHoldingRemoved(id,removed) {
+  const line=analysis.byId.get(id);
+  if(!line||(removed?!analysis.flowByLine.has(id):!line.removed)) return;
+  const edit={...editForLine(project,id)};
+  if(removed) edit.removed=true;
+  else delete edit.removed;
+  if(pointPick?.lineId===id) pointPick=null;
+  if(dlg.open) dlg.close();
+  updateLineEdit(id,edit,removed?'Entfernen der Verbindung':'Wiederherstellen der Verbindung');
+  toast(removed?'Haltung entfernt.':'Haltung wiederhergestellt.');
+}
+function canAssignDrawingText(id) {
+  const text=analysis.byId.get(id);
+  return (isDrawingText(text)||analysis.associate.has(id))&&!analysis.isRemovedDrawingText(text);
+}
+function showDrawingTextAssignment(id) {
+  if(!canAssignDrawingText(id)) return;
+  if(!analysis.lines.length) return toast('Im Projekt ist keine Haltung zum Zuordnen vorhanden.');
+  if(dlg.open) dlg.close();
+  pointPick=null;
+  movingText='';
+  newText='';
+  selected=assigningText=id;
+  render();
+  $('canvas').focus({preventScroll:true});
+}
+function assignTextToMapHolding(lineId) {
+  if(!assigningText) return;
+  if(!lineId) return toast('Klicke auf eine Haltung im Lageplan.');
+  updateDrawingTextAssignment(assigningText,lineId);
+}
+function updateDrawingTextAssignment(id,lineId) {
+  if(!canAssignDrawingText(id)) return;
+  const text=analysis.byId.get(id);
+  const line=analysis.byId.get(lineId);
+  if(lineId&&!analysis.flowByLine.has(lineId)) return toast('Bitte eine vorhandene Haltung auswählen.');
+  const previous=project.accepted[id];
+  if(!lineId&&!previous) return;
+  assigningText='';
+  const pipe=lineId&&pipeLabel(text,project.pipeMaterials);
+  const fields={};
+  if(pipe?.material) fields.material='';
+  if(pipe?.diameter!=null) fields.diameter=null;
+  const edit=lineId?editForLine(project,lineId):{};
+  const attributes=line?.holding||line?.attributes||{};
+  const hasPipeValues=Object.keys(fields).length>0;
+  if(previous!==lineId||(hasPipeValues&&(edit.pipeText!==id||
+    Object.keys(fields).some(field=>!!attributes[field])))) {
+    recordEdit('Text einer Haltung zuordnen');
+    project.accepted={...project.accepted};
+    const oldEdit=editForLine(project,previous);
+    if(previous&&previous!==lineId&&oldEdit.pipeText===id) {
+      const {pipeText,...rest}=oldEdit;
+      project.lineEdits={...project.lineEdits,[previous]:rest};
+    }
+    if(lineId) project.accepted[id]=lineId;
+    else delete project.accepted[id];
+    if(hasPipeValues) {
+      const nextEdit={...edit,pipeText:id};
+      if(line.holding) project.holdings=project.holdings.map(h=>h.id===lineId?{...h,...fields}:h);
+      else if(line.attributes) nextEdit.attributes={...line.attributes,...fields};
+      project.lineEdits={...project.lineEdits,[lineId]:nextEdit};
+    }
+  }
+  selected=lineId||id;
+  refreshData();
+  const values=[pipe?.material,pipe?.diameter!=null?`DN ${pipe.diameter}`:''].filter(Boolean).join(' · ');
+  toast(lineId?`Text ${line.object} zugeordnet.${values?' Übernommen: '+values+'.':''}`:'Automatische Textzuordnung wieder aktiv.');
+}
+function confirmDrawingTextRemoval(id) {
+  const text=analysis.byId.get(id);
+  if(!isDrawingText(text)||analysis.isRemovedDrawingText(text)) return;
+  if(!confirmDrawingTextRemovalEnabled) return changeDrawingTextRemoval(id,false);
+  dialog('Text aus Projekt löschen',`<p><strong>${esc(text.text)}</strong> aus der Planansicht entfernen?</p>
+    ${analysis.associate.has(id)?'<p>Automatische Rohrangaben aus diesem Text werden neu ausgewertet.</p>':''}
+    <p>${text.projectText?'':'Die Original-DXF bleibt erhalten. '}Du kannst den Text über die Prüfliste wiederherstellen.</p>`,`
+    <label class="checkbox footer-preference"><input type="checkbox" id="skipDrawingTextRemovalConfirmation"> Nicht mehr nachfragen</label>`+cancelButton+
+    `<button class="primary" data-remove-drawing-text="${esc(id)}">Text löschen</button>`,true);
+}
+function changeDrawingTextRemoval(id,restore) {
+  const text=analysis.byId.get(id);
+  if(!isDrawingText(text)||restore!==analysis.isRemovedDrawingText(text)) return;
+  recordEdit(restore?'Text wiederherstellen':'Text löschen');
+  const previous=project.removedDrawingTexts||[];
+  project.removedDrawingTexts=restore?previous.filter(key=>key!==id):[...previous,id];
+  selected=restore?id:'';
+  if(dlg.open) dlg.close();
+  refreshData();
+  if(restore) {
+    labels=true;
+    selectObject(id,true);
+  }
+  toast(restore?'Text wiederhergestellt.':'Text aus Projekt entfernt.');
+}
+function pointRemovalFor(p) {
+  const ends=[];
+  for(const [line,matches] of analysis.endpoint) matches.forEach((match,index)=>{
+    if(match.status==='linked'&&match.p.id===p.id) ends.push({line,index});
+  });
+  return {ids:[p.id],ends};
+}
+function confirmPointRemoval(id) {
+  const p=analysis.byId.get(id);
+  if(!canRemoveProjectPoint(p)) return;
+  if(!confirmPointRemovalEnabled) return changePointRemoval(id,false);
+  const {ends}=pointRemovalFor(p);
+  dialog('Punkt aus Projekt löschen',`<p><strong>${esc(p.num||'Messpunkt ohne Nummer')}</strong> aus Plan und Export entfernen?</p>
+    ${analysis.duplicates.has(id)?'<p>Weitere Einträge mit derselben Punktnummer bleiben im Projekt.</p>':''}
+    ${ends.length?`<p>${ends.length} zugeordnete Linienenden werden geöffnet.</p>`:''}
+    <p>Die Originalmessung bleibt erhalten. Du kannst den Punkt über die Prüfliste wiederherstellen.</p>`,`
+    <label class="checkbox footer-preference"><input type="checkbox" id="skipPointRemovalConfirmation"> Nicht mehr nachfragen</label>`+cancelButton+
+    `<button class="primary" data-remove-project-point="${esc(id)}">Punkt löschen</button>`,true);
+}
+function changePointRemoval(id,restore) {
+  const p=analysis.byId.get(id);
+  const previous=project.pointRemovals||{};
+  if(restore?!Object.hasOwn(previous,id):!canRemoveProjectPoint(p)) return;
+  recordEdit(restore?'Punkt wiederherstellen':'Punkt löschen');
+  project.pointRemovals={...previous};
+  if(restore) {
+    delete project.pointRemovals[id];
+    selected=[id,...previous[id].ids].find(key=>analysis.byId.has(key))||'';
+  } else {
+    project.pointRemovals[id]=pointRemovalFor(p);
+    selected='';
+  }
+  pointPick=null;
+  if(dlg.open) dlg.close();
+  refreshData();
+  if(restore&&selected) {
+    const restored=analysis.projectPoint(analysis.byId.get(selected));
+    if(restored) selectObject(restored.id,true);
+  }
+  toast(restore?'Punkt wiederhergestellt.':'Punkt aus Projekt entfernt.');
 }
 function applyPointEdit(form) {
   const id=String(form.get('pointId')||''), p=analysis.byId.get(id);
   const duplicate=analysis.duplicates.get(id);
   if(!p||p.vertices||p.role==='ISYBAU-Geometrie'||analysis.projectPoint(p)!==p||duplicate?.conflict&&!duplicate.chosen) return;
   const raw=p.originalPoint||p,num=String(form.get('pointNumber')||'').trim();
+  if(isZeroPointNumber(num)) return modalError('Punktnummer 0 ist ein Platzhalter. Gib eine eigene Punktnummer ein.');
   const enteredCode=String(form.get('pointCode')||'').trim(),code=enteredCode.match(/(?:^|\.\.)(\d{4})$/)?.[1]||enteredCode;
   const x=number(form.get('x')),y=number(form.get('y')),z=number(form.get('z'));
   if(x===null||y===null||(String(form.get('z')||'').trim()&&z===null)) return modalError('Gib Rechtswert, Hochwert und bei bekannter Höhe einen gültigen Höhenwert ein.');
@@ -734,6 +1097,9 @@ function beginHolding() {
     return;
   }
   pointPick={creating:true};
+  movingText='';
+  assigningText='';
+  newText='';
   render();
 }
 const holdingKey=value=>value.trim().normalize('NFC').toLowerCase();
@@ -758,6 +1124,9 @@ function startPointPick(lineId,end) {
   if(!analysis.endpoint.has(lineId)||(end!==0&&end!==1)) return;
   const line=analysis.byId.get(lineId);
   pointPick={lineId,end};
+  movingText='';
+  assigningText='';
+  newText='';
   if(!eligibleMapPoints().length) {
     pointPick=null;
     render();
@@ -771,6 +1140,9 @@ function startPointPick(lineId,end) {
 }
 function cancelMapPointPick() {
   pointPick=null;
+  movingText='';
+  assigningText='';
+  newText='';
   render();
 }
 function mapPointHit(ids) {
@@ -878,6 +1250,7 @@ function applyLineEdit(form) {
   const line=analysis.byId.get(id), holding=line.holding, before=holding||line.attributes||{};
   let attributes;
   if(form.get('holdingNumber')!=null) {
+    const suggestion=linePipeValues(analysis.byLine.get(id));
     const name=String(form.get('holdingNumber')).trim();
     const material=String(form.get('holdingMaterial')??before.material??'').trim();
     const enteredDiameter=String(form.get('holdingDiameter')??before.diameter??'').trim();
@@ -886,7 +1259,9 @@ function applyLineEdit(form) {
     if(holdingNumbers(id).has(holdingKey(name))) return modalError('Diese Kennung ist im Projekt bereits vergeben.');
     if(material.length>120) return modalError('Das Materialfeld darf höchstens 120 Zeichen enthalten.');
     if(enteredDiameter&&(diameter===null||diameter<=0)) return modalError('Gib den Durchmesser in Millimetern als Zahl größer als null ein.');
-    attributes={number:name,material,diameter};
+    attributes={number:name,
+      material:!before.material&&material===suggestion.material?'':material,
+      diameter:before.diameter==null&&diameter===suggestion.diameter?null:diameter};
     const kind=form.get('holdingKind')??before.kind,drainage=form.get('holdingDrainage')??before.drainage;
     if(kind!==undefined&&kind!==null&&kind!=='0'&&kind!=='1') return modalError('Wähle Haltung oder Anschlussleitung.');
     if(drainage&&drainage!=='omit'&&!Object.hasOwn(isybauCodes['2024'].EntwaesserungsartType,drainage)) return modalError('Wähle eine gültige Entwässerungsart.');
@@ -931,6 +1306,7 @@ function applyLineEdit(form) {
   }
   if(direction===1||direction===-1) edit.direction=direction;
   if(previous.deviationReview) edit.deviationReview=previous.deviationReview;
+  if(previous.pipeText) edit.pipeText=previous.pipeText;
   let nextHoldings=project.holdings;
   if(holding&&attributes) {
     const nextHolding={id:holding.id,start:holding.start,end:holding.end,lastVertices:holding.lastVertices,...attributes};
@@ -974,6 +1350,28 @@ function showCrs(returnTo='') {
     (back?`<button class="secondary" data-exchange="${back}">Zurück zum Export</button>`:cancelButton)+
     '<button type="submit" form="crsForm" class="primary">Bezug bestätigen</button>',true);
 }
+const settingsSections=[
+  ['labels','Beschriftungen','text'],
+  ['logo','Logo','logo'],
+  ['map','Karte','map'],
+  ['context','Kontextmenü','more']
+];
+function selectSettingsSection(id,focus=false) {
+  for(const [key] of settingsSections) {
+    const active=key===id;
+    const tab=$('settings-tab-'+key);
+    tab.setAttribute('aria-selected',String(active));
+    tab.tabIndex=active?0:-1;
+    $('settings-panel-'+key).hidden=!active;
+    if(active&&focus) tab.focus();
+  }
+}
+function settingsError(section,message,field) {
+  selectSettingsSection(section);
+  modalError(message);
+  const form=$('settingsForm');
+  (field?form.elements.namedItem(field):$('settings-tab-'+section))?.focus();
+}
 function settings() {
   const input=(name,value)=>`<input name="${name}" type="text" inputmode="decimal" value="${fmt(value,Math.max(2,String(value).split('.')[1]?.length||0))}" required>`;
   const mapId=project.onlineMap||'topo';
@@ -987,28 +1385,43 @@ function settings() {
     <option value="">Offen lassen</option>
     ${materialOptions.map(([value,name])=>`<option value="${esc(value)}" ${project.pipeMaterials?.[code]===value?'selected':''}>${esc(value)} · ${esc(name)}</option>`).join('')}
     </select></label>`).join('');
-  dialog('Einstellungen',`<form id="settingsForm"><label class="form-field">Suchabstand für Beschriftungen wie „BE 300“ (m)${input('range',project.range)}</label>
-  <p style="margin-top:8px">Abstand vom Einfügepunkt des DXF-Texts zur Linienachse.</p>
+  const tabs=settingsSections.map(([id,label,image],i)=>`<button type="button" role="tab" id="settings-tab-${id}"
+    data-settings-section="${id}" aria-controls="settings-panel-${id}" aria-selected="${i===0}" tabindex="${i===0?0:-1}">${icon(image)} ${label}</button>`).join('');
+  const panel=(id,title,content)=>`<section class="settings-panel" id="settings-panel-${id}" role="tabpanel"
+    aria-labelledby="settings-tab-${id}"${id==='labels'?'':' hidden'}><h3>${title}</h3>${content}</section>`;
+  dialog('Einstellungen',`<form id="settingsForm" novalidate>
+  <div class="settings-layout">
+  <div class="settings-tabs" role="tablist" aria-label="Einstellungsbereiche" aria-orientation="vertical">${tabs}</div>
+  <div class="settings-content">
+  ${panel('labels','Beschriftungen',`<label class="form-field">Suchabstand für Beschriftungen wie „BE 300“ (m)${input('range',project.range)}</label>
+  <p>Abstand vom Einfügepunkt des DXF-Texts zur Linienachse.</p>
   <label class="form-field">Suchabstand für DN-Beschriftungen (m)${input('dnRange',project.dnRange??defaultDnRange)}</label>
   <details><summary>DXF-Materiallegende</summary>
     <p>Die gewählten Materialcodes gelten für eindeutige Rohrangaben im aktuellen Projekt.</p>
     ${legend?`<div class="fields-grid">${legend}</div>`:'<p>Nach dem DXF-Import erscheinen hier die gefundenen Kürzel.</p>'}
   </details>
+  <h4>Sohlenzuordnung</h4>
   <label class="form-field">Suchabstand Linienende zu Sohlenpunkt (m)${input('soleRange',project.soleRange??defaultSoleRange)}</label>
-  <p style="margin-top:8px">Die Gefälleprüfung verwendet die gemessenen Höhen der zugeordneten Punkte.</p>
-  <label class="form-field">Logo in der Kopfzeile<input type="file" name="logoFile" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"></label>
+  <p>Die Gefälleprüfung verwendet die gemessenen Höhen der zugeordneten Punkte.</p>`)}
+  ${panel('logo','Logo',`<label class="form-field">Logo in der Kopfzeile<input type="file" name="logoFile" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"></label>
   <p>PNG, JPG oder WebP bis 1 MB. Das Logo kann in der Projektdatei gespeichert werden.</p>
   <label class="form-field">Hintergrund für eigene Logos<select name="logoBackground"><option value="dark" ${logoBackground==='dark'?'selected':''}>Dunkel für helle Logos</option><option value="light" ${logoBackground==='light'?'selected':''}>Hell für dunkle Logos</option></select></label>
   <label class="form-field">Vorhandenes Logo<select name="logoAction"><option value="keep">Beibehalten</option>
-
-  ${logo?'<option value="remove">Ausblenden</option>':''}</select></label>
-  <label class="form-field">Online-Karte<select id="onlineMapChoice" name="onlineMap">${Object.entries(maps).map(([id,name])=>`<option value="${id}" ${id===mapId?'selected':''}>${esc(name)}</option>`).join('')}</select></label>
+  ${logo!==bundledBrandLogo?'<option value="rink">Rink-Logo wiederherstellen</option>':''}
+  ${logo?'<option value="remove">Ausblenden</option>':''}</select></label>`)}
+  ${panel('map','Karte',`<label class="form-field">Online-Karte<select id="onlineMapChoice" name="onlineMap">${Object.entries(maps).map(([id,name])=>`<option value="${id}" ${id===mapId?'selected':''}>${esc(name)}</option>`).join('')}</select></label>
   <div id="customMapFields" ${mapId==='custom'?'':'hidden'}>
   <label class="form-field">Online-Kachelquelle (HTTPS)<input name="tiles" type="text" value="${esc(custom.template)}"></label>
   <label class="form-field">Kartenanbieter und Lizenz<input name="tileCredit" type="text" value="${esc(custom.attribution)}"></label>
   <p>Die Kacheladresse enthält {z}, {x} und {y}.</p></div>
-  <p>Die ausgewählte Karte wird nur mit aktivierter Online-Karte und bestätigtem Projektbezug geladen.</p><div id="modalError" class="error" role="alert"></div></form>`,
-    cancelButton+'<button type="submit" form="settingsForm" class="primary">Anwenden</button>',true);
+  <p>Die ausgewählte Karte wird nur mit aktivierter Online-Karte und bestätigtem Projektbezug geladen.</p>`)}
+  ${panel('context','Kontextmenü',`<h4>Löschbestätigungen</h4>
+  <label class="checkbox"><input type="checkbox" name="confirmHoldingRemoval" ${confirmHoldingRemovalEnabled?'checked':''}> Vor dem Entfernen einer Haltung nachfragen</label>
+  <label class="checkbox"><input type="checkbox" name="confirmPointRemoval" ${confirmPointRemovalEnabled?'checked':''}> Vor dem Löschen eines Punktes nachfragen</label>
+  <label class="checkbox"><input type="checkbox" name="confirmDrawingTextRemoval" ${confirmDrawingTextRemovalEnabled?'checked':''}> Vor dem Löschen eines Textes nachfragen</label>`)}
+  <div id="modalError" class="error" role="alert"></div>
+  </div></div></form>`,
+    cancelButton+'<button type="submit" form="settingsForm" class="primary">Anwenden</button>');
 }
 function pipeLegendCodes() {
   return [...new Set([...Object.keys(project.pipeMaterials||{}),...analysis.labels.map(label=>label.materialCode).filter(Boolean)])].sort();
@@ -1020,6 +1433,7 @@ function validPipeMaterials(value) {
 async function previewFiles(files) {
   if(!files.length) return;
   pending=[];issues=[];index=0;pendingArchives=[];
+  importNumbering={prefix:project.zeroNumbering?.prefix??'P-',start:String(project.zeroNumbering?.start??1),accepted:false};
   function prepareFile(source) {
     try {
       const dxf=/\.dxf$/i.test(source.name),options={};
@@ -1064,6 +1478,17 @@ function refreshXmlPreview(entry) {
   }
 }
 const chosen=(a,b)=>a===b?'selected':'';
+function zeroNumberColumns(view,row) {
+  if(!view||view.isIsybau||!row) return [];
+  return [['number','x','y'],['sn','sx','sy']].flatMap(([id,x,y])=>{
+    const column=view.mapping[id];
+    return column>=0&&isZeroPointNumber(row.cells[column])&&
+      [x,y].every(key=>Number.isFinite(number(row.cells[view.mapping[key]],view.decimal)))?[column]:[];
+  });
+}
+function zeroNumberCount(entry) {
+  return entry.result?.rows?.reduce((total,row)=>total+zeroNumberColumns(entry.result,row).length,0)||0;
+}
 function renderImport() {
   const entry=pending[index], issuesHtml=issues.length?`<p class="error">${issues.map(esc).join('<br>')}</p>`:'';
   if(!entry) {dialog('Dateiimport',issuesHtml||'<p>Keine Dateien ausgewählt.</p>',cancelButton);return;}
@@ -1082,9 +1507,21 @@ function renderImport() {
     return;
   }
   const v=entry.result;
+  const zeroSelected=included.reduce((total,file)=>total+zeroNumberCount(file),0);
+  const zeroHere=zeroNumberCount(entry);
   const resultRows=entry.dxf?v.layers.map(layer=>[layer,...['LINE','POINT','INSERT','TEXT','MTEXT'].map(type=>v.entities.filter(e=>!e.blockPart&&e.type===type&&e.layer===layer).length)]):v.rows.slice(0,8).map(r=>[r.line,...r.cells]);
   const headers=entry.dxf?['Ebene','LINE','POINT','INSERT','TEXT','MTEXT']:[entry.xml?'Datensatz':'Zeile',...v.names];
-  const table=`<div class="table-box"><table><thead><tr>${headers.map(h=>`<th scope="col">${esc(h)}</th>`).join('')}</tr></thead><tbody>${resultRows.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  const table=`<div class="table-box"><table><thead><tr>${headers.map(h=>`<th scope="col">${esc(h)}</th>`).join('')}</tr></thead><tbody>${resultRows.map((r,i)=>{
+    const zeroColumns=entry.dxf?[]:zeroNumberColumns(v,v.rows[i]);
+    return `<tr>${r.map((c,j)=>`<td${zeroColumns.includes(j-1)?' class="invalid-point-number" title="Punktnummer 0: neue Nummer vergeben"':''}>${esc(c)}</td>`).join('')}</tr>`;
+  }).join('')}</tbody></table></div>`;
+  const numbering=zeroSelected?`<div class="notice import-numbering" role="group" aria-labelledby="zeroNumberError">
+    <p id="zeroNumberError" class="error" role="alert"><strong>Punktnummer 0 gefunden.</strong> ${zeroSelected} betroffene Einträge in den ausgewählten Dateien${zeroHere&&!entry.excluded?` (${zeroHere} in dieser Datei)`:''}.</p>
+    <p>Vergib ein Nummernschema, z. B. P-0001, P-0002. Bereits belegte Nummern überspringt Rink. Die Originaldaten bleiben erhalten.</p>
+    <div class="fields-grid"><label class="form-field">Präfix<input id="zeroPrefix" type="text" maxlength="24" value="${esc(importNumbering.prefix)}"></label>
+      <label class="form-field">Startnummer<input id="zeroStart" type="text" inputmode="numeric" value="${esc(importNumbering.start)}"></label></div>
+    <label class="checkbox"><input id="confirmZeroNumbering" type="checkbox" ${importNumbering.accepted?'checked':''}> Neue Punktnummern nach diesem Schema vergeben</label>
+  </div>`:'';
   const col=(key,label)=>`<label class="form-field">${esc(label)}<select name="${key}" data-map="${key}"><option value="-1">Ohne Zuordnung</option>${v.names.map((n,i)=>`<option value="${i}" ${chosen(i,v.mapping[key])}>${esc(n)}</option>`).join('')}</select></label>`;
   const decimal=`<label class="form-field">Dezimalzeichen<select id="decimal"><option value="." ${chosen('.',v.decimal)}>Punkt</option><option value="," ${chosen(',',v.decimal)}>Komma</option><option value="auto" ${chosen('auto',v.decimal)}>Punkt oder Komma</option></select></label>`;
   const controls=entry.xml?`<label class="form-field">XML-Element<select id="xmlElement">${(v.groups||[]).map(g=>`<option value="${esc(g.path)}" ${chosen(g.path,v.element)}>${esc(g.path)} · ${g.records.length}</option>`).join('')}</select></label>`:
@@ -1098,6 +1535,8 @@ function renderImport() {
   const readAttributes=v.attributesRead;
   const blockAttributeInfo=entry.dxf&&(readAttributes?.definitions||readAttributes?.values)?
     `<p>Blockattribute eingelesen: ${readAttributes.definitions} Definitionen (ATTDEF) · ${readAttributes.values} Werte (ATTRIB).</p>`:'';
+  const cleanedLines=entry.dxf&&v.roundManholeLinesRemoved?
+    `<p class="notice">${v.roundManholeLinesRemoved} LINE-Objekt(e) auf „Schacht_rund“ entfernt. Schachtblöcke bleiben erhalten.</p>`:'';
   const coords=included.filter(f=>!f.error).flatMap(f=>f.dxf?f.result.entities.filter(e=>!e.blockPart).flatMap(e=>e.vertices):[
     ...f.result.rows.slice(0,24).map(r=>[number(r.cells[f.result.mapping.x],f.result.decimal),number(r.cells[f.result.mapping.y],f.result.decimal)]).filter(a=>a.every(Number.isFinite)),
     ...(f.result.paths||[]).slice(0,12).flatMap(path=>path.vertices)
@@ -1106,7 +1545,7 @@ function renderImport() {
   const xmlSkipped=v.skipped?`<p class="notice">${v.skipped} Kanten mit fehlenden oder ungültigen Koordinaten.</p>`:'';
   const xmlEdges=v.isIsybau&&v.paths.length?`<div class="table-box"><table><thead><tr><th>XML-Kante</th><th>Start R / H</th><th>Ende R / H</th></tr></thead><tbody>${v.paths.slice(0,5).map(e=>
     `<tr><td>${esc(e.object)}</td><td>${esc(e.vertices[0].join(' / '))}</td><td>${esc(e.vertices.at(-1).join(' / '))}</td></tr>`).join('')}</tbody></table></div>`:'';
-  dialog('Importvorschau',fileTabs+issuesHtml+includeToggle+xmlFormat+`<p>${summary}</p>`+blockAttributeInfo+skipped+xmlSkipped+table+xmlEdges+mapping+
+  dialog('Importvorschau',fileTabs+issuesHtml+includeToggle+xmlFormat+`<p>${summary}</p>`+numbering+blockAttributeInfo+cleanedLines+skipped+xmlSkipped+table+xmlEdges+mapping+
     `<hr class="modal-rule"><p><b>Koordinaten.</b> ${esc(s.reason)}${s.crs?' Vorschlag EPSG:'+s.crs+'.':''}</p>
     ${errors.length?'<p class="error">Bitte zuerst das XML-Format der markierten Dateien prüfen.</p>':''}
     <label class="checkbox"><input id="confirmImport" type="checkbox"> Zuordnungen geprüft. Dateien im gemeinsamen Plan mit Originalkoordinaten darstellen.</label><div id="modalError" class="error" role="alert"></div>`,
@@ -1125,8 +1564,23 @@ function importNow() {
     }
     catch(e){index=i;renderImport();modalError(e.message);return;}
   }
+  const needsNumbers=ds.some(d=>!d.isybau&&d.points.some(p=>isZeroPointNumber(p.num)));
+  let newNumbers={};
+  if(needsNumbers) {
+    if(!importNumbering.accepted) return modalError('Punktnummer 0: Bitte das Schema für neue Punktnummern bestätigen.');
+    try {
+      const {prefix,start}=importNumbering;
+      if(!/^\d+$/.test(start.trim())) throw Error('Bitte eine positive ganze Startnummer eingeben.');
+      const used=[...analysis.byId.values()].map(item=>item.vertices?item.object:item.num);
+      newNumbers=numberImportedZeroPoints(ds,used,prefix.trim(),Number(start));
+    } catch(e) {return modalError(e.message);}
+  }
   recordEdit('Dateiimport');
   project.datasets.push(...ds);project.plans.push(...plans);
+  if(needsNumbers) {
+    project.pointEdits={...project.pointEdits,...newNumbers};
+    project.zeroNumbering={prefix:importNumbering.prefix.trim(),start:Number(importNumbering.start)};
+  }
   if(pendingArchives.length) project.archives=[...(project.archives||[]),...pendingArchives.filter(a=>included.some(f=>f.source.archive===a.id))];
   dlg.close();refreshData();
   const s=projectSuggestion();
@@ -1159,6 +1613,14 @@ function openProjectFile(file) {
     const choices=p?.pointChoices;
     const pointEdits=p?.pointEdits;
     const shaftPairEdits=p?.shaftPairEdits;
+    const pointRemovals=p?.pointRemovals;
+    const drawingTextEdits=p?.drawingTextEdits;
+    const textPositions=p?.drawingTextPositions;
+    const drawingTexts=p?.drawingTexts;
+    const validNewTexts=drawingTexts===undefined||(array(drawingTexts)&&drawingTexts.every(t=>t&&
+      typeof t.id==='string'&&t.id&&typeof t.text==='string'&&t.text.trim()&&t.text.length<=2000&&
+      array(t.position)&&t.position.length===2&&t.position.every(Number.isFinite))&&
+      new Set(drawingTexts.map(t=>t.id)).size===drawingTexts.length);
     const holdings=p?.holdings;
     const validHoldings=holdings===undefined||(array(holdings)&&holdings.every(h=>h&&
       ['id','number','start','end'].every(key=>typeof h[key]==='string'&&h[key])&&
@@ -1174,16 +1636,26 @@ function openProjectFile(file) {
       Object.values(shaftPairEdits).every(e=>e&&typeof e==='object'&&!array(e)&&
         (e.omit===undefined||e.omit===true)&&
         ((e.deck===undefined&&e.sole===undefined)||(typeof e.deck==='string'&&e.deck&&typeof e.sole==='string'&&e.sole))));
+    const validPointRemovals=pointRemovals===undefined||(pointRemovals&&typeof pointRemovals==='object'&&!array(pointRemovals)&&
+      Object.values(pointRemovals).every(e=>e&&array(e.ids)&&e.ids.length&&e.ids.every(id=>typeof id==='string')&&
+        array(e.ends)&&e.ends.every(end=>end&&typeof end.line==='string'&&(end.index===0||end.index===1))));
+    const validDrawingTextEdits=drawingTextEdits===undefined||(drawingTextEdits&&typeof drawingTextEdits==='object'&&!array(drawingTextEdits)&&
+      Object.values(drawingTextEdits).every(value=>typeof value==='string'&&value.trim()&&value.length<=2000));
+    const validTextPositions=textPositions===undefined||(textPositions&&typeof textPositions==='object'&&!array(textPositions)&&
+      Object.values(textPositions).every(position=>array(position)&&position.length===2&&position.every(Number.isFinite)));
     const validEdits=edits===undefined||(edits&&typeof edits==='object'&&!array(edits)&&Object.values(edits).every(edit=>
       edit&&typeof edit==='object'&&!array(edit)&&
       (edit.start===undefined||typeof edit.start==='string')&&(edit.end===undefined||typeof edit.end==='string')&&
+      (edit.pipeText===undefined||typeof edit.pipeText==='string')&&
       (edit.deviationReview===undefined||typeof edit.deviationReview==='string')&&
       (edit.direction===undefined||edit.direction===1||edit.direction===-1)));
     if(p?.format!=='rink-isybau'||p.version!==1||typeof p.title!=='string'||!Number.isFinite(p.range)||p.range<0||
-      !validPointEdits||!validShaftPairEdits||!validHoldings||!validChoices||!validEdits||(p.pointCodeNames!==undefined&&!validCodeNames(p.pointCodeNames))||
+      !validPointEdits||!validDrawingTextEdits||!validNewTexts||!validTextPositions||!validPointRemovals||!validShaftPairEdits||!validHoldings||!validChoices||!validEdits||
+      (p.pointCodeNames!==undefined&&!validCodeNames(p.pointCodeNames))||
       (p.pipeMaterials!==undefined&&!validPipeMaterials(p.pipeMaterials))||
       (p.dnRange!==undefined&&(!Number.isFinite(p.dnRange)||p.dnRange<0))||
       (p.excludedPoints!==undefined&&(!array(p.excludedPoints)||!p.excludedPoints.every(id=>typeof id==='string')))||
+      (p.removedDrawingTexts!==undefined&&(!array(p.removedDrawingTexts)||!p.removedDrawingTexts.every(id=>typeof id==='string')))||
       (p.logo!==undefined&&p.logo!==''&&!validLogo(p.logo))||
       (p.logoBackground!==undefined&&!['light','dark'].includes(p.logoBackground))||
       (p.onlineMap!==undefined&&!['auto','custom',...Object.keys(onlineMaps)].includes(p.onlineMap))||
@@ -1195,12 +1667,16 @@ function openProjectFile(file) {
         (d.xmlGeometry===undefined||array(d.xmlGeometry)&&d.xmlGeometry.every(e=>geometry(e)&&e.xml===true)))||
       !p.plans.every(d=>source(d)&&array(d.layers)&&d.layers.every(l=>typeof l==='string')&&array(d.entities)&&d.entities.every(geometry)))
       throw new Error('Die Datei ist kein unterstütztes Rink-ISYBAU-Projekt.');
-    p.plans=p.plans.map(enrichDxfAttributes);
+    p.plans=p.plans.map(plan=>cleanDxfPlan(enrichDxfAttributes(plan)));
     startProject(p);
     toast('Projekt geöffnet.');
   }).catch(e=>toast(e.message));
 }
 function startProject(p,demo=false) {
+  closePlanContextMenu();
+  movingText='';
+  assigningText='';
+  newText='';
   editHistory.length=0;
   redoHistory.length=0;
   savedRevision=editRevision=0;
@@ -1267,9 +1743,42 @@ $('redoEdit').onclick=()=>navigateEdits(redoHistory,editHistory,'wiederholt');
 $('crs').onclick=()=>showCrs();
 $('settings').onclick=settings;
 $('newHolding').onclick=beginHolding;
+$('newText').onclick=showNewDrawingText;
 $('cancelPointPick').onclick=cancelMapPointPick;
+document.addEventListener('pointerdown',e=>{
+  if(!e.target.closest?.('#planContextMenu')) closePlanContextMenu();
+});
+document.addEventListener('focusin',e=>{
+  if(!e.target.closest?.('#planContextMenu')) closePlanContextMenu();
+});
 document.addEventListener('keydown',e=>{
-  if(e.key==='Escape'&&pointPick&&!dlg.open) cancelMapPointPick();
+  const section=e.target?.dataset?.settingsSection;
+  if(section&&['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End'].includes(e.key)) {
+    const index=settingsSections.findIndex(([id])=>id===section);
+    const length=settingsSections.length;
+    const previous=e.key==='ArrowUp'||e.key==='ArrowLeft';
+    const next=e.key==='Home'?0:e.key==='End'?length-1:(index+(previous?-1:1)+length)%length;
+    e.preventDefault();
+    selectSettingsSection(settingsSections[next][0],true);
+    return;
+  }
+  if(e.key==='Escape'&&!dlg.open) {
+    if(!$('planContextMenu').hidden) closePlanContextMenu(true);
+    else if(pointPick||movingText||assigningText||newText) cancelMapPointPick();
+  }
+  if(e.key!=='Delete'||e.defaultPrevented||e.isComposing||e.repeat||e.ctrlKey||e.altKey||e.metaKey||dlg.open||pointPick||movingText||assigningText||newText||!$('planContextMenu').hidden||
+    e.target?.isContentEditable||e.target?.closest?.('input, textarea, select')) return;
+  const object=analysis.byId.get(selected);
+  if(isDrawingText(object)&&!analysis.isRemovedDrawingText(object)) {
+    e.preventDefault();
+    confirmDrawingTextRemoval(object.id);
+  } else if(canRemoveProjectPoint(object)) {
+    e.preventDefault();
+    confirmPointRemoval(object.id);
+  } else if(object&&analysis.flowByLine.has(object.id)) {
+    e.preventDefault();
+    confirmHoldingRemoval(object.id);
+  }
 });
 $('textToggle').onclick=()=>{labels=!labels;render();};
 $('fit').onclick=$('overview').onclick=()=>map.fit();
@@ -1281,11 +1790,30 @@ document.addEventListener('click',e=>{
   const b=e.target.closest('button');
   if(!b) return;
   const d=b.dataset;
+  if(d.settingsSection) selectSettingsSection(d.settingsSection,true);
+  if(b.closest('#planContextMenu')) closePlanContextMenu(true);
   if('close' in d) dlg.close();
   if(d.tab||b.id==='showSources') {tab=d.tab||'files';document.querySelector('.checks').classList.remove('collapsed');renderChecks();}
   if(d.select) selectObject(d.select,true,true);
   if(d.renameCode) showCodeNameEditor(d.renameCode);
   if(d.editPoint) showPointEditor(d.editPoint);
+  if(d.confirmPointRemoval) confirmPointRemoval(d.confirmPointRemoval);
+  if(d.removeProjectPoint) {
+    if($('skipPointRemovalConfirmation')?.checked) setPointRemovalConfirmation(false);
+    changePointRemoval(d.removeProjectPoint,false);
+  }
+  if(d.restoreProjectPoint) changePointRemoval(d.restoreProjectPoint,true);
+  if(d.confirmTextRemoval) confirmDrawingTextRemoval(d.confirmTextRemoval);
+  if(d.assignDrawingText) showDrawingTextAssignment(d.assignDrawingText);
+  if(d.resetTextAssignment) updateDrawingTextAssignment(d.resetTextAssignment,'');
+  if(d.editDrawingText) showDrawingTextEditor(d.editDrawingText);
+  if(d.moveDrawingText) beginDrawingTextMove(d.moveDrawingText);
+  if(d.resetDrawingText) updateDrawingText(d.resetDrawingText);
+  if(d.removeDrawingText) {
+    if($('skipDrawingTextRemovalConfirmation')?.checked) setDrawingTextRemovalConfirmation(false);
+    changeDrawingTextRemoval(d.removeDrawingText,false);
+  }
+  if(d.restoreDrawingText) changeDrawingTextRemoval(d.restoreDrawingText,true);
   if(d.resetPointEdit&&Object.hasOwn(project.pointEdits||{},d.resetPointEdit)) {
     recordEdit('Wiederherstellen der Originalwerte');
     delete project.pointEdits[d.resetPointEdit];
@@ -1293,20 +1821,12 @@ document.addEventListener('click',e=>{
   }
   if(b.id==='addHoldingVia') $('holdingVia').insertAdjacentHTML('beforeend',viaField());
   if('removeVia' in d) b.closest('.via-field').remove();
-  if(d.confirmRemove) {
-    const line=analysis.byId.get(d.confirmRemove);
-    if(line) dialog('Verbindung entfernen',`<p>Verbindung ${esc(line.object)} aus dem Projekt entfernen?</p>
-      <p>${line.native?'Die Messpunkte bleiben erhalten.':'Die Messpunkte und die ursprüngliche DXF-Linie bleiben erhalten.'} Du kannst die Verbindung über die Prüfliste wiederherstellen.</p>`,cancelButton+
-      `<button class="primary" data-remove-holding="${esc(line.id)}">Entfernen</button>`,true);
+  if(d.confirmRemove) confirmHoldingRemoval(d.confirmRemove);
+  if(d.removeHolding) {
+    if($('skipHoldingRemovalConfirmation')?.checked) setHoldingRemovalConfirmation(false);
+    setHoldingRemoved(d.removeHolding,true);
   }
-  if(d.removeHolding||d.restoreHolding) {
-    const id=d.removeHolding||d.restoreHolding, edit={...editForLine(project,id)};
-    if(d.removeHolding) edit.removed=true;
-    else delete edit.removed;
-    if(pointPick?.lineId===id) pointPick=null;
-    if(dlg.open) dlg.close();
-    updateLineEdit(id,edit,d.removeHolding?'Entfernen der Verbindung':'Wiederherstellen der Verbindung');
-  }
+  if(d.restoreHolding) setHoldingRemoved(d.restoreHolding,false);
   if(d.pickLine) {
     if(dlg.open) dlg.close();
     startPointPick(d.pickLine,Number(d.pickEnd));
@@ -1362,6 +1882,7 @@ document.addEventListener('click',e=>{
 });
 document.addEventListener('change',e=>{
   const t=e.target,d=t.dataset;
+  if(t.id==='confirmZeroNumbering') importNumbering.accepted=t.checked;
   if(t.id==='includeImportFile'&&pending[index]) {pending[index].excluded=!t.checked;renderImport();}
   if(t.id==='profileHolding'&&t.value) selectObject(t.value,true,true);
   if(t.id==='onlineMapChoice') $('customMapFields').hidden=t.value!=='custom';
@@ -1379,6 +1900,10 @@ document.addEventListener('change',e=>{
     renderImport();
   }
 });
+document.addEventListener('input',e=>{
+  if(e.target.id==='zeroPrefix') importNumbering.prefix=e.target.value;
+  if(e.target.id==='zeroStart') importNumbering.start=e.target.value;
+});
 document.addEventListener('submit',async e=>{
   e.preventDefault();
   const form=new FormData(e.target);
@@ -1389,33 +1914,34 @@ document.addEventListener('submit',async e=>{
     case 'renumberPointForm': applyPointRenumber(form);break;
     case 'shaftPairForm': applyShaftRowEdit(form);break;
     case 'lineEditForm': applyLineEdit(form);break;
-    case 'association': {
-      const line=String(form.get('line'));
-      if(project.accepted[selected]!==line) {
-        recordEdit('Linienzuordnung');
-        project.accepted[selected]=line;
-        refreshData();
-      }
-      toast('Linienzuordnung bestätigt.');break;
-    }
+    case 'drawingTextForm': updateDrawingText(String(form.get('textId')||''),form.get('drawingText')??'');break;
+    case 'newTextForm': beginNewDrawingText(form.get('drawingText'));break;
     case 'settingsForm': {
       const range=number(form.get('range')),soleRange=number(form.get('soleRange')),dnRange=number(form.get('dnRange'));
-      if([range,soleRange,dnRange].some(v=>v===null||v<0)) return modalError('Bitte für die Suchabstände Werte ab 0 m eingeben.');
+      const invalidRange=[['range',range],['dnRange',dnRange],['soleRange',soleRange]].find(([,v])=>v===null||v<0);
+      if(invalidRange) return settingsError('labels','Bitte für die Suchabstände Werte ab 0 m eingeben.',invalidRange[0]);
       const pipeMaterials=Object.fromEntries(pipeLegendCodes().map(code=>[code,String(form.get('pipeMaterial:'+code)||'')]).filter(([,material])=>material));
-      if(!validPipeMaterials(pipeMaterials)) return modalError('Bitte gültige Materialcodes in der DXF-Materiallegende wählen.');
+      if(!validPipeMaterials(pipeMaterials)) return settingsError('labels','Bitte gültige Materialcodes in der DXF-Materiallegende wählen.');
       const onlineMap=String(form.get('onlineMap')||project.onlineMap||'topo');
       if(!['auto','custom',...Object.keys(onlineMaps)].includes(onlineMap)) return;
       const template=String(form.get('tiles')||'').trim(),attribution=String(form.get('tileCredit')||'').trim();
       if(onlineMap==='custom'&&(!validTileTemplate(template)||!attribution))
-        return modalError('Gib eine zulässige HTTPS-Kachelquelle mit {z}, {x}, {y} und Quellenangabe ein.');
+        return settingsError('map','Gib eine zulässige HTTPS-Kachelquelle mit {z}, {x}, {y} und Quellenangabe ein.',
+          validTileTemplate(template)?'tileCredit':'tiles');
       const targetProject=project,file=form.get('logoFile');
       const logoAction=form.get('logoAction');
-      let logo=logoAction==='remove'?'':undefined;
+      let logo=logoAction==='rink'?bundledBrandLogo:logoAction==='remove'?'':undefined;
       if(file?.size) {
-        try {logo=await readLogo(file);} catch(err) {if(project===targetProject&&dlg.open) modalError(err.message);return;}
+        try {logo=await readLogo(file);} catch(err) {
+          if(project===targetProject&&dlg.open&&$('settingsForm')===e.target) settingsError('logo',err.message,'logoFile');
+          return;
+        }
         if(project!==targetProject||!dlg.open||$('settingsForm')!==e.target) return;
       }
       const logoBackground=form.get('logoBackground');
+      setHoldingRemovalConfirmation(form.has('confirmHoldingRemoval'));
+      setPointRemovalConfirmation(form.has('confirmPointRemoval'));
+      setDrawingTextRemovalConfirmation(form.has('confirmDrawingTextRemoval'));
       const preferencesChanged=(logo!==undefined&&logo!==localLogo)||
         (['light','dark'].includes(logoBackground)&&logoBackground!==localLogoBackground);
       const settingsChanged=range!==project.range||soleRange!==(project.soleRange??defaultSoleRange)||dnRange!==(project.dnRange??defaultDnRange)||

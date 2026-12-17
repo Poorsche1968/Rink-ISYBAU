@@ -90,6 +90,10 @@ function makeIsybau(project,model,options) {
   const numbers=new Set();
   const lengthOk=s=>typeof s==='string'&&s.trim()&&Array.from(s).length<=30&&!/[\x00-\x1f]/.test(s);
   for(const p of exportPoints) {
+    if(isZeroPointNumber(p.num)) {
+      error.push(`${p.source} · Datensatz ${p.line}: Punktnummer 0 durch eine eindeutige Nummer ersetzen.`);
+      continue;
+    }
     const duplicate=model.duplicates.get(p.id);
     if(duplicate?.conflict&&!duplicate.chosen&&!numbers.has(p.num)) {
       error.push(`${p.num} · Projektpunkt in der Prüfliste auswählen.`);
